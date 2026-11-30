@@ -239,7 +239,12 @@ def _fetch_chunk(chunk_dir: str, run_id: str, gen: int) -> tuple[str, bool]:
         )
         time.sleep(POLL_INTERVAL_S)
     logging.info(f"Fetching {remote_uri} -> {local_path}")
-    subprocess.run(["rclone", "copyto", remote_uri, str(local_path)], check=True)
+    # Download to a temp name and rename on success: rclone 1.60 preallocates the full-size file
+    # for multi-thread downloads, so a killed/in-flight fetch must never sit at `local_path`
+    # (a restart would see it "exists" and train on a half-written chunk).
+    tmp_path = local_path.with_name(local_path.name + ".partial")
+    subprocess.run(["rclone", "copyto", remote_uri, str(tmp_path)], check=True)
+    os.replace(tmp_path, local_path)
     return str(local_path), True
 
 
