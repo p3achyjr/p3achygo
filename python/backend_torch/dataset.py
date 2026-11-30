@@ -78,6 +78,7 @@ class ChunkDataset:
         *,
         num_workers: int = 0,
         device=None,
+        drop_last: bool = False,
     ):
         self._path = path
         self._batch_size = batch_size
@@ -90,7 +91,10 @@ class ChunkDataset:
             _ChunkIterableDataset(path),
             batch_size=batch_size,
             num_workers=num_workers,
+            drop_last=drop_last,
         )
+        self._num_workers = num_workers
+        self._drop_last = drop_last
         self._num_records: int | None = None
 
     @property
@@ -110,4 +114,8 @@ class ChunkDataset:
         if self._num_records is None:
             self._num_records = _count_records(self._path)
         n, b = self._num_records, self._batch_size
+        if self._drop_last:
+            # drop_last applies per worker (records are sharded round-robin).
+            w = max(1, self._num_workers)
+            return sum((n // w + (1 if i < n % w else 0)) // b for i in range(w))
         return (n + b - 1) // b

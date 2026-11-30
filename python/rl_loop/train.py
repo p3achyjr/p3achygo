@@ -144,7 +144,10 @@ def train_one_gen(
     # over-subscribing small boxes. See profile_workers_sweep.py for the
     # measurement.
     num_workers = min(8, max(1, multiprocessing.cpu_count() // 2))
-    ds = ChunkDataset(chunk_path, batch_size, num_workers=num_workers)
+    # drop_last: every training step is exactly `batch_size`. A partial last batch per worker
+    # gave a new shape almost every gen, and cudagraph trees recorded + kept new graphs for
+    # each one (GPU memory grew until OOM). Drops < num_workers*batch_size samples per gen.
+    ds = ChunkDataset(chunk_path, batch_size, num_workers=num_workers, drop_last=True)
     num_batches = len(ds)
 
     logging.info(f"Batch Size: {batch_size}")
