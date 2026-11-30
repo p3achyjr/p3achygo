@@ -147,6 +147,13 @@ def _configure_norm_control(live_model, optimizer, config, model_gen, batch_num)
     )
     inner = getattr(optimizer, "inner_optimizer", optimizer)
     weights, baseline = _trunk_weight_params(live_model), None
+    # 2026-11-30 KataGo match: adaptive ratio measured on KataGo's "normal" group
+    # (trunk matrices minus attention Q/K/V/O), separate "input" baseline, head
+    # ("output") decay fixed (no LR / adaptive scaling).
+    from backend_torch.optimizer import katago_param_sets
+
+    kg = katago_param_sets(live_model)
+    normal_baseline = input_baseline = None
     if FLAGS.adaptive_wd_baseline_path:
         bp = Path(FLAGS.adaptive_wd_baseline_path)
         if not bp.exists():
@@ -154,25 +161,43 @@ def _configure_norm_control(live_model, optimizer, config, model_gen, batch_num)
                 json.dumps(
                     {
                         "norm": inner.params_norm(weights),
+                        "normal_norm": inner.params_norm(kg["normal"]),
+                        "input_norm": inner.params_norm(kg["input"]),
                         "gen": model_gen,
                         "batch_num": batch_num,
                     }
                 )
             )
-        baseline = float(json.loads(bp.read_text())["norm"])
+        bj = json.loads(bp.read_text())
+        baseline = float(bj["norm"])
+        normal_baseline = bj.get("normal_norm")
+        input_baseline = bj.get("input_norm")
+        assert normal_baseline and input_baseline, (
+            f"{bp} lacks normal_norm/input_norm (KataGo-match baselines); add them "
+            "from the run's initial model"
+        )
     all_gammas, all_betas = _trunk_gammas_betas(live_model)
     gammas = all_gammas if FLAGS.gamma_center1_wd_factor > 0 else []
     betas = all_betas if FLAGS.trunk_beta_noreg else []
     inner.configure_norm_control(
         adaptive_params=weights if baseline else (),
-        baseline_norm=baseline,
+        baseline_norm=normal_baseline if baseline else None,
+        adaptive_measure_params=kg["normal"],
+        input_params=kg["input"],
+        input_baseline=input_baseline,
+        output_params=kg["output"],
+        output_center1_params=kg["output_gamma"],
         center1_params=gammas,
         center1_wd_factor=FLAGS.gamma_center1_wd_factor,
         noreg_params=betas,
     )
     logging.info(
         f"Norm control: adaptive WD on {len(weights) if baseline else 0} trunk "
-        f"weights (baseline {baseline}, norm now {inner.params_norm(weights):.4f}); "
+        f"weights, ratio measured on {len(kg['normal'])} 'normal' (baseline "
+        f"{normal_baseline}, now {inner.params_norm(kg['normal']):.4f}); input "
+        f"{len(kg['input'])} (baseline {input_baseline}, now "
+        f"{inner.params_norm(kg['input']):.4f}); output {len(kg['output'])} + "
+        f"{len(kg['output_gamma'])} gammas (fixed WD); "
         f"center-1 WD x{FLAGS.gamma_center1_wd_factor} on {len(gammas)} trunk "
         f"gammas; noreg on {len(betas)} trunk betas"
     )
@@ -190,6 +215,7 @@ def _log_norms(live_model, optimizer, gen):
         f"Norm control end of gen {gen}: trunk weight norm "
         f"{inner.params_norm(_trunk_weight_params(live_model)):.4f} "
         f"(ratio {inner.last_norm_ratio}, adaptive scale {inner._adaptive_scale:.4f}); "
+        f"input ratio {inner.last_input_norm_ratio} scale {inner._input_scale:.4f}; "
         f"trunk gamma median {g.median():.4f} mean {g.mean():.4f}; "
         f"beta |median| {b.abs().median():.4f}; lr {inner.learning_rate:.4g}"
     )
