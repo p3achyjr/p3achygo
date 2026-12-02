@@ -100,7 +100,7 @@ class CountingEngine : public Engine {
 
   // Compute f(tid) for each slot and write to all kSlotElems elements.
   // yield() between slots widens the window for races.
-  void RunInference() override {
+  void RunInference(int) override {
     int gen = generation_.fetch_add(1, std::memory_order_relaxed) + 1;
     for (int t = 0; t < num_threads_; ++t) {
       int fval = SlotFn(t);

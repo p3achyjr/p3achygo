@@ -51,7 +51,7 @@ class NullEngine final : public Engine {
   Kind kind() override { return Kind::kUnknown; }
   std::string path() override { return "null"; }
   void LoadBatch(int, const GoFeatures&) override {}
-  void RunInference() override {}
+  void RunInference(int) override {}
   void GetBatch(int, NNInferResult& result) override {
     result.move_probs.fill(1.0f / constants::kMaxMovesPerPosition);
     result.move_logits.fill(0.0f);

@@ -24,7 +24,7 @@ class TFEngine : public Engine {
   virtual Engine::Kind kind() override = 0;
   virtual std::string path() override = 0;
   virtual void LoadBatch(int batch_id, const GoFeatures& features) override = 0;
-  virtual void RunInference() override = 0;
+  virtual void RunInference(int batch_size) override = 0;
   virtual void GetBatch(int batch_id, NNInferResult& result) override = 0;
   virtual void GetOwnership(
       int batch_id,

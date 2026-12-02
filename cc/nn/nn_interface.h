@@ -162,10 +162,13 @@ class NNInterface final {
               int num_shared_search_tasks,
               WakeStrategy wake_strategy = WakeStrategy::kGenCounter);
   // Round-free search (SignalKind::kRoundFree). `engine` has batch size
-  // `engine_batch`, at most `num_threads`.
+  // `engine_batch`, at most `num_threads`. With `timeout` > 0 (us), once a row
+  // is queued the engine waits up to `timeout` for the queue to reach
+  // min(engine_batch, registered threads) rows; with 0 it runs at once.
   NNInterface(int num_threads, size_t cache_size,
               std::unique_ptr<Engine> engine, int engine_batch,
-              WakeStrategy wake_strategy = WakeStrategy::kGenCounter);
+              WakeStrategy wake_strategy = WakeStrategy::kGenCounter,
+              int64_t timeout = 0);
   ~NNInterface();
 
   // Disable Copy
@@ -287,7 +290,7 @@ class NNInterface final {
   inline void SignalLoadedAndBlockUntilReady(int thread_id)
       ABSL_LOCKS_EXCLUDED(mu_) {
     if (num_threads_ == 1) {
-      engine_->RunInference();
+      engine_->RunInference(1);
       return;
     }
     ThreadInfo& thread_info = thread_info_[thread_id];
@@ -318,6 +321,7 @@ class NNInterface final {
   void InferRoundFreeLoop();
   void InferRoundFree() ABSL_LOCKS_EXCLUDED(mu_);
   static bool RoundFreeReady(NNInterface* self);
+  static bool RoundFreeFull(NNInterface* self);
 
   std::string id_;
   int num_registered_threads_ ABSL_GUARDED_BY(mu_);
@@ -356,6 +360,16 @@ class NNInterface final {
 
   // kRoundFree only.
   int rf_engine_batch_ = 0;
+  // Inference thread only: rows and engine runs, logged at destruction.
+  uint64_t rf_rows_ = 0;
+  uint64_t rf_batches_ = 0;
+  // Stats logged at destruction. Non-round-free: engine runs, rows actually
+  // loaded in them, and runs that fired on the timeout.
+  uint64_t infer_runs_ = 0;
+  uint64_t infer_rows_ = 0;
+  uint64_t infer_timeout_runs_ = 0;
+  std::atomic<uint64_t> cache_lookups_{0};
+  std::atomic<uint64_t> cache_hits_{0};
   std::deque<int> rf_queue_ ABSL_GUARDED_BY(mu_);  // Queued thread ids.
   std::vector<GoFeatures> rf_staged_;              // Per-thread input.
   std::vector<NNInferResult> rf_results_;          // Per-thread output.

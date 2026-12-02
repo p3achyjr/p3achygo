@@ -53,7 +53,7 @@ class NullEngine final : public nn::Engine {
   Kind kind() override { return Kind::kUnknown; }
   std::string path() override { return "null"; }
   void LoadBatch(int, const nn::GoFeatures&) override {}
-  void RunInference() override {}
+  void RunInference(int) override {}
   void GetBatch(int, nn::NNInferResult& result) override {
     result.move_probs.fill(1.0f / constants::kMaxMovesPerPosition);
     result.move_logits.fill(0.0f);
@@ -109,8 +109,8 @@ Search::Params MakeParams(int num_threads, int visit_budget) {
       .total_visit_budget = visit_budget,
       .total_visit_time_ms = 0,
       .puct_params = PuctParams::Builder()
-                        .set_kind(PuctRootSelectionPolicy::kVisitCount)
-                        .build(),
+                         .set_kind(PuctRootSelectionPolicy::kVisitCount)
+                         .build(),
       .q_fn_kind = mcts::QFnKind::kIdentity,
       .n_fn_kind = mcts::NFnKind::kVirtualVisit,
       .descent_policy_kind = mcts::DescentPolicyKind::kDeterministic,

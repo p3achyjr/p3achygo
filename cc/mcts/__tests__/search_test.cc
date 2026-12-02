@@ -59,7 +59,7 @@ class NullEngine final : public nn::Engine {
   Kind kind() override { return Kind::kUnknown; }
   std::string path() override { return "null"; }
   void LoadBatch(int, const nn::GoFeatures&) override {}
-  void RunInference() override {}
+  void RunInference(int) override {}
   void GetBatch(int, nn::NNInferResult& result) override {
     result.move_probs.fill(1.0f / constants::kMaxMovesPerPosition);
     result.move_logits.fill(0.0f);
@@ -154,7 +154,7 @@ class HashEngine final : public nn::Engine {
     mix(static_cast<uint64_t>(f.color + 3));
     h_[i] = h | 1;
   }
-  void RunInference() override {}
+  void RunInference(int) override {}
   void GetBatch(int i, nn::NNInferResult& r) override {
     uint64_t st = h_[i];
     const auto next = [&st]() {

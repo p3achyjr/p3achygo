@@ -36,24 +36,30 @@ using namespace ::nn;
 
 class TrtEngineImpl : public TrtEngine {
  public:
-  TrtEngineImpl(std::string path, int batch_size, int version);
+  TrtEngineImpl(std::string path, int batch_size, int version, bool dynamic);
   ~TrtEngineImpl();
 
   Engine::Kind kind() override { return Engine::Kind::kTrt; }
   std::string path() override { return path_; }
   void LoadBatch(int batch_id, const GoFeatures& features) override;
-  void RunInference() override;
+  void RunInference(int batch_size) override;
   void GetBatch(int batch_id, NNInferResult& result) override;
   void GetOwnership(int batch_id,
                     std::array<float, constants::kNumBoardLocs>& own) override;
 
  private:
   struct BufferHandle {
-    size_t size;
+    size_t size;  // bytes, at the full batch size
     nv::Dims dims;
     void* host_buf;
     void* device_buf;
+    bool batched;  // leading dim is the (dynamic) batch dim
   };
+
+  // Bytes of the first `n` rows (the whole buffer if it has no batch dim).
+  size_t NumBytes(const BufferHandle& b, int n) const {
+    return b.batched ? b.size / batch_size_ * n : b.size;
+  }
 
   std::unordered_map<std::string, BufferHandle> buf_map_;
   std::unique_ptr<nv::IRuntime> runtime_;
@@ -63,6 +69,10 @@ class TrtEngineImpl : public TrtEngine {
 
   std::vector<float> scores_;
   const int batch_size_;
+  // Dynamic mode: RunInference(n) runs n rows (setInputShape per call, copies
+  // n rows each way, no CUDA graph). Static mode runs all batch_size_ rows.
+  const bool dynamic_;
+  int cur_batch_size_;  // batch dim currently set on the context
   const std::string path_;
   const int version_;
 
@@ -83,8 +93,11 @@ class TrtEngineImpl : public TrtEngine {
   cudaGraphExec_t cuda_graph_exec_{};
 };
 
-TrtEngineImpl::TrtEngineImpl(std::string path, int batch_size, int version)
+TrtEngineImpl::TrtEngineImpl(std::string path, int batch_size, int version,
+                             bool dynamic)
     : batch_size_(batch_size),
+      dynamic_(dynamic),
+      cur_batch_size_(batch_size),
       path_(path),
       version_(version),
       planes_shape_{batch_size_, BOARD_LEN, BOARD_LEN,
@@ -121,7 +134,8 @@ TrtEngineImpl::TrtEngineImpl(std::string path, int batch_size, int version)
     nv::Dims dims = engine_->getTensorShape(name);
 
     CHECK(dims.nbDims > 0);
-    if (dims.d[0] == -1) dims.d[0] = batch_size_;
+    const bool batched = dims.d[0] == -1;
+    if (batched) dims.d[0] = batch_size_;
     size_t num_elems = std::accumulate(&dims.d[0], &dims.d[dims.nbDims], 1,
                                        std::multiplies<size_t>());
     size_t num_bytes = num_elems * sizeof(float);
@@ -129,6 +143,7 @@ TrtEngineImpl::TrtEngineImpl(std::string path, int batch_size, int version)
     BufferHandle buf_handle;
     buf_handle.size = num_bytes;
     buf_handle.dims = dims;
+    buf_handle.batched = batched;
     CUDA_OK(cudaMallocHost(&buf_handle.host_buf, num_bytes));
     CUDA_OK(cudaMalloc(&buf_handle.device_buf, num_bytes));
     exec_context_->setTensorAddress(name, buf_handle.device_buf);
@@ -161,10 +176,29 @@ TrtEngineImpl::TrtEngineImpl(std::string path, int batch_size, int version)
                                  input_scores.dims);
   }
 
+  if (dynamic_) {
+    for (const char* name :
+         {nn::trt::input::kPlanesName, nn::trt::input::kFeaturesName}) {
+      CHECK(buf_map_[name].batched)
+          << "dynamic TRT engine needs a dynamic batch dim on input `" << name
+          << "` (engine built with static shapes?): " << path_;
+      const nv::Dims max_dims =
+          engine_->getProfileShape(name, 0, nv::OptProfileSelector::kMAX);
+      CHECK(batch_size_ <= max_dims.d[0])
+          << "batch size " << batch_size_ << " exceeds the engine profile max "
+          << max_dims.d[0] << " for `" << name << "`: " << path_;
+    }
+  }
+
   // Warmup run before capture.
   CHECK(exec_context_->enqueueV3(stream_));
   cudaStreamSynchronize(stream_);
-  TryCaptureGraph();
+  if (dynamic_) {
+    LOG(INFO) << "Dynamic-batch TRT engine (max batch " << batch_size_
+              << "), CUDA graphs off.";
+  } else {
+    TryCaptureGraph();
+  }
 }
 
 TrtEngineImpl::~TrtEngineImpl() {
@@ -237,7 +271,23 @@ void TrtEngineImpl::LoadBatch(int batch_id, const GoFeatures& features) {
                  batch_id, version_);
 }
 
-void TrtEngineImpl::RunInference() {
+void TrtEngineImpl::RunInference(int batch_size) {
+  const int n = dynamic_ ? batch_size : batch_size_;
+  CHECK(n >= 1 && n <= batch_size_)
+      << "RunInference batch " << n << " not in [1, " << batch_size_ << "]";
+  if (n != cur_batch_size_) {
+    for (const char* name :
+         {nn::trt::input::kPlanesName, nn::trt::input::kFeaturesName,
+          nn::trt::input::kScoresName}) {
+      auto it = buf_map_.find(name);
+      if (it == buf_map_.end() || !it->second.batched) continue;
+      nv::Dims dims = it->second.dims;
+      dims.d[0] = n;
+      CHECK(exec_context_->setInputShape(name, dims));
+    }
+    cur_batch_size_ = n;
+  }
+
   // Inputs.
   BufferHandle input_planes = buf_map_[nn::trt::input::kPlanesName];
   BufferHandle input_features = buf_map_[nn::trt::input::kFeaturesName];
@@ -255,11 +305,11 @@ void TrtEngineImpl::RunInference() {
   BufferHandle output_mcts_dist = buf_map_[nn::trt::output::kMctsDistName];
 
   cudaMemcpyAsync(input_planes.device_buf, input_planes.host_buf,
-                  input_planes.size, cudaMemcpyHostToDevice, stream_);
+                  NumBytes(input_planes, n), cudaMemcpyHostToDevice, stream_);
   cudaMemcpyAsync(input_features.device_buf, input_features.host_buf,
-                  input_features.size, cudaMemcpyHostToDevice, stream_);
+                  NumBytes(input_features, n), cudaMemcpyHostToDevice, stream_);
   cudaMemcpyAsync(input_scores.device_buf, input_scores.host_buf,
-                  input_scores.size, cudaMemcpyHostToDevice, stream_);
+                  NumBytes(input_scores, n), cudaMemcpyHostToDevice, stream_);
   if (cuda_graph_initialized_) {
     auto err = cudaGraphLaunch(cuda_graph_exec_, stream_);
     if (err != cudaSuccess) {
@@ -282,23 +332,27 @@ void TrtEngineImpl::RunInference() {
     CHECK(exec_context_->enqueueV3(stream_));
   }
   cudaMemcpyAsync(output_pi_logits.host_buf, output_pi_logits.device_buf,
-                  output_pi_logits.size, cudaMemcpyDeviceToHost, stream_);
+                  NumBytes(output_pi_logits, n), cudaMemcpyDeviceToHost,
+                  stream_);
   cudaMemcpyAsync(output_pi_probs.host_buf, output_pi_probs.device_buf,
-                  output_pi_probs.size, cudaMemcpyDeviceToHost, stream_);
+                  NumBytes(output_pi_probs, n), cudaMemcpyDeviceToHost,
+                  stream_);
   cudaMemcpyAsync(output_outcome.host_buf, output_outcome.device_buf,
-                  output_outcome.size, cudaMemcpyDeviceToHost, stream_);
-  cudaMemcpyAsync(output_own.host_buf, output_own.device_buf, output_own.size,
-                  cudaMemcpyDeviceToHost, stream_);
+                  NumBytes(output_outcome, n), cudaMemcpyDeviceToHost, stream_);
+  cudaMemcpyAsync(output_own.host_buf, output_own.device_buf,
+                  NumBytes(output_own, n), cudaMemcpyDeviceToHost, stream_);
   cudaMemcpyAsync(output_score.host_buf, output_score.device_buf,
-                  output_score.size, cudaMemcpyDeviceToHost, stream_);
+                  NumBytes(output_score, n), cudaMemcpyDeviceToHost, stream_);
   if (version_ != 0) {
     cudaMemcpyAsync(output_opt_logits.host_buf, output_opt_logits.device_buf,
-                    output_opt_logits.size, cudaMemcpyDeviceToHost, stream_);
-    cudaMemcpyAsync(output_err2_outcome.host_buf,
-                    output_err2_outcome.device_buf, output_err2_outcome.size,
-                    cudaMemcpyDeviceToHost, stream_);
+                    NumBytes(output_opt_logits, n), cudaMemcpyDeviceToHost,
+                    stream_);
+    cudaMemcpyAsync(
+        output_err2_outcome.host_buf, output_err2_outcome.device_buf,
+        NumBytes(output_err2_outcome, n), cudaMemcpyDeviceToHost, stream_);
     cudaMemcpyAsync(output_mcts_dist.host_buf, output_mcts_dist.device_buf,
-                    output_mcts_dist.size, cudaMemcpyDeviceToHost, stream_);
+                    NumBytes(output_mcts_dist, n), cudaMemcpyDeviceToHost,
+                    stream_);
   }
   cudaStreamSynchronize(stream_);
 
@@ -382,8 +436,9 @@ void TrtEngineImpl::GetOwnership(
 
 /* static */ std::unique_ptr<TrtEngine> TrtEngine::Create(std::string path,
                                                           int batch_size,
-                                                          int version) {
-  return std::make_unique<TrtEngineImpl>(path, batch_size, version);
+                                                          int version,
+                                                          bool dynamic) {
+  return std::make_unique<TrtEngineImpl>(path, batch_size, version, dynamic);
 }
 
 }  // namespace nn

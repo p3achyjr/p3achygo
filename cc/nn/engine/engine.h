@@ -34,7 +34,9 @@ class Engine {
   virtual Kind kind() = 0;
   virtual std::string path() = 0;
   virtual void LoadBatch(int batch_id, const GoFeatures& features) = 0;
-  virtual void RunInference() = 0;
+  // Runs the first `batch_size` rows (1 <= batch_size <= the engine's batch
+  // size). Fixed-batch engines ignore it and run every row.
+  virtual void RunInference(int batch_size) = 0;
   virtual void GetBatch(int batch_id, NNInferResult& result) = 0;
   virtual void GetOwnership(
       int batch_id, std::array<float, constants::kNumBoardLocs>& own) = 0;

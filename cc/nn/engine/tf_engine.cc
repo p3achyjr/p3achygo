@@ -96,7 +96,7 @@ class TFEngineImpl : public TFEngine {
 
   std::string path() override { return path_; }
   void LoadBatch(int batch_id, const GoFeatures& features) override;
-  void RunInference() override;
+  void RunInference(int batch_size) override;  // fixed batch: ignored
   void GetBatch(int batch_id, NNInferResult& result) override;
   void GetOwnership(int batch_id,
                     std::array<float, constants::kNumBoardLocs>& own) override;
@@ -238,7 +238,7 @@ void TFEngineImpl::LoadBatch(int batch_id, const GoFeatures& features) {
   }
 }
 
-void TFEngineImpl::RunInference() {
+void TFEngineImpl::RunInference(int /* batch_size */) {
   const std::vector<std::string>& input_names =
       kind_ == Kind::kXLA ? kXlaInputNames : kInputNames;
   const std::vector<std::string>& output_names = [](TFEngine::Kind kind) {

@@ -57,3 +57,19 @@ if(BUILD_BINARIES AND USE_CUDA AND USE_TENSORRT)
         )
     endif()
 endif()
+
+# Dynamic-batch TRT engine check: dynamic RunInference(n) vs static full batch.
+if(BUILD_BINARIES AND USE_CUDA AND USE_TENSORRT)
+    add_executable(dynamic_batch_check dynamic_batch_check.cc)
+    target_link_libraries(dynamic_batch_check PRIVATE
+        engine_factory
+        go_dataset
+        trt_engine
+        absl::flags
+        absl::flags_parse
+        absl::log
+        absl::log_initialize
+        absl::check
+        absl::str_format
+    )
+endif()
