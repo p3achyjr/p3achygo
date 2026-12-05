@@ -11,7 +11,7 @@ class TrtEngineImpl : public TrtEngine {
   Engine::Kind kind() override { return Engine::Kind::kTrt; }
   std::string path() override { return ""; }
   void LoadBatch(int batch_id, const GoFeatures& features) override {};
-  void RunInference() override {};
+  void RunInference(int batch_size) override {};
   // Uniform policy / neutral value. Real inference is unavailable in CPU-only
   // builds, but leaving `result` uninitialized makes search UB, so emit a valid
   // degenerate distribution instead. Lets sanitizer builds play real games.
@@ -34,7 +34,8 @@ class TrtEngineImpl : public TrtEngine {
 
 /* static */ std::unique_ptr<TrtEngine> TrtEngine::Create(std::string path,
                                                           int batch_size,
-                                                          int version) {
+                                                          int version,
+                                                          bool dynamic) {
   return std::make_unique<TrtEngineImpl>();
 }
 

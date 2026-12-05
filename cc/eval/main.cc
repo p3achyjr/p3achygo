@@ -46,6 +46,12 @@ ABSL_FLAG(int, num_games, 0, "Number of eval games");
 ABSL_FLAG(int, cache_size, constants::kDefaultNNCacheSize / 2,
           "Default size of cache.");
 ABSL_FLAG(int, timeout, kTimeoutUs, "NNInterface timeout in us.");
+ABSL_FLAG(
+    bool, nn_round_free, false,
+    "Both players: dynamic-batch TRT engines + round-free NNInterfaces "
+    "(FIFO request queue, each engine run takes whatever is queued, one "
+    "shared NN cache of cache_size entries). --timeout: once a request is "
+    "queued, wait up to this many us for a full batch (0: run at once).");
 ABSL_FLAG(std::string, id, "", "Optional Run ID");
 
 // Per-player config files. When provided, each file sets the base config for
@@ -423,21 +429,35 @@ int main(int argc, char** argv) {
 
   const int timeout_us = absl::GetFlag(FLAGS_timeout);
   const int cache_size = absl::GetFlag(FLAGS_cache_size);
+  const bool round_free = absl::GetFlag(FLAGS_nn_round_free);
   std::unique_ptr<nn::Engine> cur_engine = nn::CreateEngine(
       nn::KindFromEnginePath(cur_model_path), cur_model_path, cur_batch_size,
-      nn::GetVersionFromModelPath(cur_model_path));
+      nn::GetVersionFromModelPath(cur_model_path), round_free);
   std::unique_ptr<nn::Engine> cand_engine = nn::CreateEngine(
       nn::KindFromEnginePath(cand_model_path), cand_model_path, cand_batch_size,
-      nn::GetVersionFromModelPath(cand_model_path));
+      nn::GetVersionFromModelPath(cand_model_path), round_free);
+  // Round-free: thread ids are the same as above (serial: game_id; parallel:
+  // game_id * threads_per_game + worker), the engine runs up to all of them.
+  const auto make_round_free = [&](int batch_size,
+                                   std::unique_ptr<nn::Engine> engine) {
+    CHECK(batch_size > 1) << "--nn_round_free needs num_games * "
+                             "num_threads_per_game > 1, got "
+                          << batch_size;
+    return std::make_unique<nn::NNInterface>(
+        batch_size, cache_size, std::move(engine), batch_size,
+        nn::NNInterface::WakeStrategy::kGenCounter, timeout_us);
+  };
   std::unique_ptr<nn::NNInterface> cur_nn_interface =
-      cur_uses_search
+      round_free ? make_round_free(cur_batch_size, std::move(cur_engine))
+      : cur_uses_search
           ? std::make_unique<nn::NNInterface>(
                 cur_batch_size, timeout_us, cache_size, std::move(cur_engine),
                 nn::NNInterface::SignalKind::kExplicit, num_games)
           : std::make_unique<nn::NNInterface>(num_games, timeout_us, cache_size,
                                               std::move(cur_engine));
   std::unique_ptr<nn::NNInterface> cand_nn_interface =
-      cand_uses_search
+      round_free ? make_round_free(cand_batch_size, std::move(cand_engine))
+      : cand_uses_search
           ? std::make_unique<nn::NNInterface>(
                 cand_batch_size, timeout_us, cache_size, std::move(cand_engine),
                 nn::NNInterface::SignalKind::kExplicit, num_games)

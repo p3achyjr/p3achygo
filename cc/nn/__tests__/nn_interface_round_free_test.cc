@@ -53,7 +53,7 @@ class EchoEngine final : public Engine {
     in_[i] = f.komi;
     ++loaded_;
   }
-  void RunInference() override {
+  void RunInference(int) override {
     max_rows_ = std::max(max_rows_, loaded_);
     if (loaded_ > 1) multi_row_batches_.fetch_add(1);
     batches_.fetch_add(1);
@@ -95,10 +95,11 @@ class EchoEngine final : public Engine {
 };
 
 void RunRoundFreeStress(int num_threads, int engine_batch, size_t cache_size,
-                        NNInterface::WakeStrategy wake) {
+                        NNInterface::WakeStrategy wake, int64_t timeout = 0) {
   auto* engine = new EchoEngine(engine_batch);
   NNInterface nn_interface(num_threads, cache_size,
-                           std::unique_ptr<Engine>(engine), engine_batch, wake);
+                           std::unique_ptr<Engine>(engine), engine_batch, wake,
+                           timeout);
   CHECK(nn_interface.signal_kind() == NNInterface::SignalKind::kRoundFree);
   std::atomic<bool> stop{false};
   std::atomic<int> wrong{0};
@@ -172,6 +173,11 @@ TEST_CASE("NNInterface round-free: thread / batch / cache / wake sweep") {
                          wake);
       RunRoundFreeStress(/*num_threads=*/64, /*engine_batch=*/64, cache_size,
                          wake);
+      // Batch-fill wait.
+      RunRoundFreeStress(/*num_threads=*/32, /*engine_batch=*/16, cache_size,
+                         wake, /*timeout=*/500);
+      RunRoundFreeStress(/*num_threads=*/64, /*engine_batch=*/64, cache_size,
+                         wake, /*timeout=*/2000);
     }
   }
 }

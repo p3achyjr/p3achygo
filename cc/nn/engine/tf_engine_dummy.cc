@@ -1,6 +1,5 @@
-#include "cc/nn/engine/tf_engine.h"
-
 #include "absl/log/log.h"
+#include "cc/nn/engine/tf_engine.h"
 
 namespace nn {
 namespace {
@@ -35,7 +34,7 @@ class TFEngineImpl : public TFEngine {
     LOG(INFO) << "Dummy TFEngine::LoadBatch called for batch_id: " << batch_id;
   }
 
-  void RunInference() override {
+  void RunInference(int batch_size) override {
     LOG(INFO) << "Dummy TFEngine::RunInference called (no-op)";
   }
 
@@ -48,9 +47,8 @@ class TFEngineImpl : public TFEngine {
     result.score_probs.fill(0.0f);
   }
 
-  void GetOwnership(
-      int batch_id,
-      std::array<float, constants::kNumBoardLocs>& own) override {
+  void GetOwnership(int batch_id,
+                    std::array<float, constants::kNumBoardLocs>& own) override {
     LOG(INFO) << "Dummy TFEngine::GetOwnership called for batch_id: "
               << batch_id;
     // Initialize with zeros

@@ -54,10 +54,13 @@ int GetVersionFromModelPath(std::string path) {
 }
 
 std::unique_ptr<Engine> CreateEngine(Engine::Kind kind, std::string path,
-                                     int batch_size, int version) {
+                                     int batch_size, int version,
+                                     bool dynamic_batch) {
+  CHECK(!dynamic_batch || kind == Engine::Kind::kTrt)
+      << "dynamic batch is TensorRT only";
   switch (kind) {
     case Engine::Kind::kTrt:
-      return TrtEngine::Create(path, batch_size, version);
+      return TrtEngine::Create(path, batch_size, version, dynamic_batch);
     case Engine::Kind::kTF:
       CHECK(version == 0) << "Unsupported";
       return TFEngine::Create(path, TFEngine::Kind::kTF, batch_size);

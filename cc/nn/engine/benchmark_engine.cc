@@ -78,7 +78,7 @@ void Benchmark(Engine* const engine, GoDataset* const go_ds, Stats& stats) {
   // Warm up.
   LOG(INFO) << "Warming Up...";
   for (int i = 0; i < 100; ++i) {
-    engine->RunInference();
+    engine->RunInference(go_ds->batch_size());
   }
 
   LOG(INFO) << "Starting Benchmark...";
@@ -93,7 +93,7 @@ void Benchmark(Engine* const engine, GoDataset* const go_ds, Stats& stats) {
     }
 
     auto start = std::chrono::steady_clock::now();
-    engine->RunInference();
+    engine->RunInference(batch.size());
     auto end = std::chrono::steady_clock::now();
     auto elapsed_us =
         std::chrono::duration_cast<std::chrono::microseconds>(end - start)

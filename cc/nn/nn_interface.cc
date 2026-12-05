@@ -2,6 +2,7 @@
 
 #include <stdlib.h>
 
+#include <algorithm>
 #include <atomic>
 #include <thread>
 
@@ -81,7 +82,7 @@ NNInterface::NNInterface(int num_threads, int64_t timeout, size_t cache_size,
 
 NNInterface::NNInterface(int num_threads, size_t cache_size,
                          std::unique_ptr<Engine> engine, int engine_batch,
-                         WakeStrategy wake_strategy)
+                         WakeStrategy wake_strategy, int64_t timeout)
     : num_registered_threads_(num_threads),
       num_threads_(num_threads),
       signal_kind_(SignalKind::kRoundFree),
@@ -89,7 +90,7 @@ NNInterface::NNInterface(int num_threads, size_t cache_size,
       running_(true),
       cache_(std::make_unique<SharedNNCache>(cache_size)),
       held_hits_(num_threads),
-      timeout_(0),
+      timeout_(timeout),
       engine_(std::move(engine)),
       symmetries_(num_threads),
       num_shared_search_tasks_(1),
@@ -106,8 +107,9 @@ NNInterface::NNInterface(int num_threads, size_t cache_size,
   infer_thread_ = std::thread(&NNInterface::InferRoundFreeLoop, this);
 
   LOG(INFO) << "NNInterface Initialized (round-free, " << num_threads_
-            << " threads, engine batch " << rf_engine_batch_
-            << "). Engine Type: `" << KindToString(engine_->kind()) << "`";
+            << " threads, engine batch " << rf_engine_batch_ << ", timeout "
+            << timeout_ << "us). Engine Type: `"
+            << KindToString(engine_->kind()) << "`";
 }
 
 NNInterface::~NNInterface() {
@@ -117,6 +119,25 @@ NNInterface::~NNInterface() {
 
   if (infer_thread_.joinable()) {
     infer_thread_.join();
+  }
+  if (signal_kind_ == SignalKind::kRoundFree && rf_batches_ > 0) {
+    LOG(INFO) << "Round-free NNInterface: " << rf_rows_ << " rows in "
+              << rf_batches_ << " engine runs, mean batch "
+              << static_cast<double>(rf_rows_) / rf_batches_ << ", "
+              << infer_timeout_runs_ << " runs fired on the timeout";
+  }
+  if (infer_runs_ > 0) {
+    LOG(INFO) << "NNInterface: " << infer_rows_ << " rows in " << infer_runs_
+              << " engine runs (batch " << num_threads_ << "), mean rows "
+              << static_cast<double>(infer_rows_) / infer_runs_ << ", "
+              << infer_timeout_runs_ << " runs fired on the timeout";
+  }
+  const uint64_t lookups = cache_lookups_.load();
+  if (lookups > 0) {
+    LOG(INFO) << "NN cache: " << cache_hits_.load() << " hits / " << lookups
+              << " lookups ("
+              << 100.0 * static_cast<double>(cache_hits_.load()) / lookups
+              << "%)";
   }
 }
 
@@ -141,7 +162,9 @@ NNInferResult NNInterface::LoadAndGetInference(int thread_id, const Game& game,
                                                Probability& probability) {
   NNKey cache_key = MakeKey(game, color_to_move);
 
+  cache_lookups_.fetch_add(1, std::memory_order_relaxed);
   if (std::optional<NNInferResult> hit = cache_->Get(thread_id, cache_key)) {
+    cache_hits_.fetch_add(1, std::memory_order_relaxed);
     // Cached. Immediately return result.
     absl::MutexLock l(&mu_);
     thread_info_[thread_id].res_cached = true;
@@ -214,8 +237,10 @@ void NNInterface::LoadEntry(int thread_id, int offset, const game::Game& game,
   const int canonical_tid = thread_id + offset;
   NNKey cache_key = MakeKey(game, color_to_move);
 
+  cache_lookups_.fetch_add(1, std::memory_order_relaxed);
   if (std::optional<NNInferResult> hit =
           cache_->Get(canonical_tid, cache_key)) {
+    cache_hits_.fetch_add(1, std::memory_order_relaxed);
     // Cached. Do not need to wait for this thread. Hold the result for
     // FetchEntry: a shared cache may evict the entry before then.
     held_hits_[canonical_tid] = *hit;
@@ -356,9 +381,11 @@ void NNInterface::Infer() {
   //      sequences correctly even if a game's workers are split across two
   //      inference cycles: the barrier only opens once every worker has both
   //      finished descending (LoadEntry called) and fetched its eval result.
+  bool timed_out = false;
   if (timeout_ > 0) {
-    mu_.LockWhenWithTimeout(absl::Condition(this, &NNInterface::ShouldInfer),
-                            absl::Microseconds(timeout_));
+    timed_out = !mu_.LockWhenWithTimeout(
+        absl::Condition(this, &NNInterface::ShouldInfer),
+        absl::Microseconds(timeout_));
   } else {
     mu_.LockWhen(absl::Condition(this, &NNInterface::ShouldInfer));
   }
@@ -392,7 +419,12 @@ void NNInterface::Infer() {
   }
 
   // Run Inference.
-  engine_->RunInference();
+  engine_->RunInference(num_threads_);
+  ++infer_runs_;
+  infer_timeout_runs_ += timed_out;
+  for (const ThreadInfo& thread : thread_info_) {
+    infer_rows_ += thread.registered && thread.loaded_for_inference;
+  }
   for (int thread_id = 0; thread_id < num_threads_; ++thread_id) {
     ThreadInfo& thread = thread_info_[thread_id];
     if (thread.registered && thread.loaded_for_inference) {
@@ -448,6 +480,12 @@ bool NNInterface::ShouldInfer() const {
          !self->rf_queue_.empty();
 }
 
+/* static */ bool NNInterface::RoundFreeFull(NNInterface* self) {
+  return !self->running_.load(std::memory_order_acquire) ||
+         static_cast<int>(self->rf_queue_.size()) >=
+             std::min(self->rf_engine_batch_, self->num_registered_threads_);
+}
+
 void NNInterface::InferRoundFreeLoop() {
   while (running_.load(std::memory_order_acquire)) {
     InferRoundFree();
@@ -461,6 +499,10 @@ void NNInterface::InferRoundFreeLoop() {
 // until res_ready is set below.
 void NNInterface::InferRoundFree() {
   mu_.LockWhen(absl::Condition(&RoundFreeReady, this));
+  if (timeout_ > 0 && !RoundFreeFull(this)) {
+    infer_timeout_runs_ += !mu_.AwaitWithTimeout(
+        absl::Condition(&RoundFreeFull, this), absl::Microseconds(timeout_));
+  }
   if (!running_.load(std::memory_order_acquire)) {
     mu_.Unlock();
     return;
@@ -479,7 +521,9 @@ void NNInterface::InferRoundFree() {
   for (int i = 0; i < static_cast<int>(rows.size()); ++i) {
     engine_->LoadBatch(i, rf_staged_[rows[i]]);
   }
-  engine_->RunInference();
+  engine_->RunInference(static_cast<int>(rows.size()));
+  rf_rows_ += rows.size();
+  ++rf_batches_;
   for (int i = 0; i < static_cast<int>(rows.size()); ++i) {
     engine_->GetBatch(i, rf_results_[rows[i]]);
     if (ownership[i]) engine_->GetOwnership(i, rf_ownership_[rows[i]]);
