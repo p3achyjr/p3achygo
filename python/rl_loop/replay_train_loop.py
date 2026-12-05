@@ -9,7 +9,7 @@ index order. This loop trains one epoch on each, in order, and differs from
 
   - LR follows KataGo's sample-keyed schedule (`lr_scale_auto2` attenuation and
     the 2M-sample warmup from katago/python/train.py), rescaled so the first
-    stage is --base_lr.
+    stage is --base_lr; or, with --lr_wsd_total_samples, warmup-stable-decay.
   - SWA is decoupled from golden boundaries: the live weights are folded into
     the SWA every --swa_period_batches batches with momentum SWA_MOMENTUM.
   - An SWA model (with recomputed BN statistics) and a live checkpoint are saved
@@ -56,6 +56,16 @@ flags.DEFINE_string("val_ds_path", "", "Path to validation dataset.")
 flags.DEFINE_string("state_path", "", "JSON file with trainer progress.")
 flags.DEFINE_float("base_lr", 1e-4, "LR of the first schedule stage.")
 flags.DEFINE_integer("swa_period_batches", 1000, "Batches between SWA updates.")
+flags.DEFINE_float(
+    "lr_wsd_total_samples",
+    0,
+    "If > 0: warmup-stable-decay (Hagele et al. 2024): KataGo sample warmup, hold "
+    "--base_lr, then decay to 0 over the last --lr_wsd_decay_frac of this many samples.",
+)
+flags.DEFINE_float(
+    "lr_wsd_decay_frac", 0.2, "WSD: fraction of total samples spent decaying."
+)
+flags.DEFINE_enum("lr_wsd_shape", "1-sqrt", ["1-sqrt", "linear"], "WSD cooldown shape.")
 
 POLL_INTERVAL_S = 30
 
@@ -97,12 +107,24 @@ def katago_lr(samples: float, base_lr: float) -> float:
         if samples < bound:
             factor = f
             break
-    warmup = 1.0
+    return base_lr * (factor / _KATAGO_LR_SCALE_AUTO2[0][1]) * _warmup(samples)
+
+
+def wsd_lr(
+    samples: float, base_lr: float, total: float, frac: float, shape: str
+) -> float:
+    """Warmup-stable-decay: KataGo warmup x base_lr, then decay to 0 over the last `frac` of `total`."""
+    start = total * (1 - frac)
+    x = min(max((samples - start) / (total - start), 0.0), 1.0)
+    decay = 1 - x**0.5 if shape == "1-sqrt" else 1 - x
+    return base_lr * decay * _warmup(samples)
+
+
+def _warmup(samples: float) -> float:
     for bound, w in _KATAGO_WARMUP:
         if samples < bound:
-            warmup = w
-            break
-    return base_lr * (factor / _KATAGO_LR_SCALE_AUTO2[0][1]) * warmup
+            return w
+    return 1.0
 
 
 class _SampleKeyedLR:
@@ -116,9 +138,22 @@ class _SampleKeyedLR:
     def __call__(self, opt_step=None):
         step = self.opt_step0 if opt_step is None else opt_step
         batch = self.batch_num0 + (step - self.opt_step0)
+        if FLAGS.lr_wsd_total_samples > 0:
+            return wsd_lr(
+                batch * self.batch_size,
+                self.base_lr,
+                FLAGS.lr_wsd_total_samples,
+                FLAGS.lr_wsd_decay_frac,
+                FLAGS.lr_wsd_shape,
+            )
         return katago_lr(batch * self.batch_size, self.base_lr)
 
     def info(self) -> str:
+        if FLAGS.lr_wsd_total_samples > 0:
+            return (
+                f"WSD {FLAGS.lr_wsd_shape} base {self.base_lr} total "
+                f"{FLAGS.lr_wsd_total_samples:.4g} decay frac {FLAGS.lr_wsd_decay_frac}, now {self():.3g}"
+            )
         return f"KataGo auto2, base {self.base_lr}, now {self():.3g}"
 
 

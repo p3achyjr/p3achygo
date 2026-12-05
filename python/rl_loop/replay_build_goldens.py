@@ -2,6 +2,8 @@
 Builds temporary goldens for a sliding-window replay of an existing run's
 self-play data (KataGo-style train bucket: --reuse training samples per new
 data row, drawn uniformly from the training window as it stood at that point).
+--end_gen stops early, --window_rows fixes the window size, and --plan_only prints
+the step plan with total samples (the value for the trainer's --lr_wsd_total_samples).
 
 Step t ends its window at generation E_t = start_gen + t * gens_per_step.
   N_t = rows produced through generation E_t (from the raw chunk filenames)
@@ -44,6 +46,15 @@ flags.DEFINE_integer(
 )
 flags.DEFINE_integer(
     "max_pending", 3, "Untrained goldens to keep ahead of the trainer."
+)
+flags.DEFINE_integer(
+    "end_gen", 0, "If > 0: last window end; stop after the step ending here (else: source tip)."
+)
+flags.DEFINE_integer(
+    "window_rows", 0, "If > 0: fixed training window (rows) instead of the source run's formula."
+)
+flags.DEFINE_bool(
+    "plan_only", False, "Print the step plan and total samples (for --lr_wsd_total_samples), then exit."
 )
 
 SP_CHUNK_RE = re.compile(r"gen(\d+)_b(\d+)_g(\d+)_n(\d+)_t(\d+)_(.*)\.tfrecord\.zz")
@@ -97,7 +108,35 @@ def run_shuffler(chunk_dir: Path, idx: int, end_gen: int, window: int, p: float)
         raise RuntimeError(f"shuffler exited {rc}")
 
 
+def _window(n_t: int) -> int:
+    return FLAGS.window_rows if FLAGS.window_rows > 0 else training_window_size(n_t)
+
+
+def _samples(t: int, new_rows: int) -> int:
+    return FLAGS.initial_samples if t == 0 else int(FLAGS.reuse * new_rows)
+
+
+def plan(chunks) -> None:
+    """Logs every step's window end, window and samples, and the run's total samples."""
+    rows_through = lambda g: sum(c[2] for c in chunks if c[0] <= g)
+    tip = max(c[0] for c in chunks) - 1
+    last = min(FLAGS.end_gen, tip) if FLAGS.end_gen > 0 else tip
+    total, t = 0, 0
+    while FLAGS.start_gen + t * FLAGS.gens_per_step <= last:
+        end_gen = FLAGS.start_gen + t * FLAGS.gens_per_step
+        n_t = rows_through(end_gen)
+        s = _samples(t, n_t - rows_through(end_gen - FLAGS.gens_per_step))
+        total += s
+        logging.info(f"step {t}: end_gen {end_gen} N {n_t} window {_window(n_t)} samples {s} total {total}")
+        t += 1
+    print(f"steps {t} window ends [{FLAGS.start_gen}, {FLAGS.start_gen + (t - 1) * FLAGS.gens_per_step}] "
+          f"total_samples {total}")
+
+
 def main(_):
+    if FLAGS.plan_only:
+        plan(list_chunks())
+        return
     work = Path(FLAGS.work_dir)
     chunk_dir, golden_dir = work / "chunks", work / "goldens"
     chunk_dir.mkdir(parents=True, exist_ok=True)
@@ -114,6 +153,10 @@ def main(_):
     while True:
         t = state["step"]
         end_gen = FLAGS.start_gen + t * FLAGS.gens_per_step
+        if FLAGS.end_gen > 0 and end_gen > FLAGS.end_gen:
+            logging.info(f"Window end {end_gen} is past --end_gen {FLAGS.end_gen}; done.")
+            (golden_dir / "DONE").touch()
+            return
         # The newest generation at the source may still be filling.
         if end_gen > max(c[0] for c in chunks) - 1:
             chunks = list_chunks()
@@ -123,8 +166,8 @@ def main(_):
                 return
         n_t = rows_through(end_gen)
         new_rows = n_t - rows_through(end_gen - FLAGS.gens_per_step)
-        samples = FLAGS.initial_samples if t == 0 else int(FLAGS.reuse * new_rows)
-        window = training_window_size(n_t)
+        samples = _samples(t, new_rows)
+        window = _window(n_t)
         files, window_rows = window_files(chunks, end_gen, window)
         m = max(1, math.ceil(samples / FLAGS.max_golden_rows))
         p = min(1.0, samples / (m * window_rows))
