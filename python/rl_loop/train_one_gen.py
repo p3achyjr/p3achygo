@@ -5,6 +5,7 @@ Trains a model for one generation and writes it back to disk.
 from __future__ import annotations
 
 import sys
+import torch
 import gcs_utils as gcs
 from dataset import ChunkDataset
 from backend_shim import (
@@ -19,6 +20,7 @@ from backend_shim import (
 import rl_loop.model_utils as model_utils
 import rl_loop.train
 import rl_loop.config
+import rl_loop.norm_control as norm_control
 
 from absl import app, flags, logging
 from pathlib import Path
@@ -44,6 +46,26 @@ flags.DEFINE_string("val_ds_path", "", "Path to val ds")
 flags.DEFINE_string("batch_num_path", "", "File storing batch counter.")
 flags.DEFINE_boolean("save_trt", True, "Whether to save TRT converted model.")
 flags.DEFINE_string("trt_convert_path", "", "Path to TRT convert binary.")
+flags.DEFINE_boolean(
+    "batch_renorm", False, "Train trunk BNs with Batch Renorm (torch only)."
+)
+flags.DEFINE_float("brn_rmax", 3.0, "Batch Renorm r clip.")
+flags.DEFINE_float("brn_dmax", 5.0, "Batch Renorm d clip.")
+flags.DEFINE_integer(
+    "brn_ramp_batches", 0, "Ramp rmax/dmax from 1/0 over this many batches."
+)
+flags.DEFINE_float(
+    "trunk_bn_eps",
+    0.0,
+    "If > 0, set every trunk BN eps to this value (function-preserving gamma "
+    "and optimizer-moment rescale; saved in the checkpoint config). 0 = keep.",
+)
+flags.DEFINE_float(
+    "gamma_pull_tau_steps",
+    0.0,
+    "If > 0, trunk BN gammas are pulled toward 1 with this time constant in "
+    "steps (gamma -= (gamma - 1) / tau per step) instead of decaying toward 0.",
+)
 
 
 def get_model_path(models_dir: str, gen: int) -> Tuple[str, int]:
@@ -97,16 +119,66 @@ def main(_):
             "This should only happen for model_0000."
         )
     swa_model = load_model(swa_model_path)
+    if FLAGS.batch_renorm:
+        from backend_torch.model_layers_common import enable_batch_renorm
+
+        n = enable_batch_renorm(
+            live_model.blocks, FLAGS.brn_rmax, FLAGS.brn_dmax, FLAGS.brn_ramp_batches
+        )
+        logging.info(
+            f"Batch Renorm on {n} trunk BNs: rmax={FLAGS.brn_rmax} "
+            f"dmax={FLAGS.brn_dmax} ramp_batches={FLAGS.brn_ramp_batches}"
+        )
     # Apply backend-specific training-time transforms (no-op on TF).
     live_model = compile_for_training(live_model)
+    if FLAGS.trunk_bn_eps > 0 and any(
+        m.eps != FLAGS.trunk_bn_eps
+        for m in live_model.blocks.modules()
+        if isinstance(m, torch.nn.BatchNorm2d)
+    ):
+        from backend_torch.model_layers_common import set_bn_eps
+        from backend_shim import make_optimizer
+
+        # Build the optimizer now (train_one_gen accepts the object) so the
+        # gamma moments can be rescaled together with gamma.
+        optimizer = make_optimizer(
+            live_model,
+            config,
+            ConstantLRSchedule(rl_loop.train.get_lr(config, FLAGS.gen)),
+            is_gpu,
+            loaded_state=optimizer,
+        )
+        inner = getattr(optimizer, "inner_optimizer", optimizer)
+        n_live = set_bn_eps(live_model.blocks, FLAGS.trunk_bn_eps, inner.state)
+        n_swa = set_bn_eps(swa_model.blocks, FLAGS.trunk_bn_eps)
+        live_model._config["trunk_bn_eps"] = FLAGS.trunk_bn_eps
+        swa_model._config["trunk_bn_eps"] = FLAGS.trunk_bn_eps
+        logging.info(
+            f"Trunk BN eps -> {FLAGS.trunk_bn_eps}: {n_live} live / {n_swa} SWA BNs "
+            "(gamma + optimizer moments rescaled)"
+        )
+    with open(FLAGS.batch_num_path, "r") as f:  # assumes file is already created.
+        batch_num = int(f.read())
+    center1_rate = (
+        1.0 / FLAGS.gamma_pull_tau_steps if FLAGS.gamma_pull_tau_steps > 0 else 0.0
+    )
+    if norm_control.enabled(center1_rate):
+        optimizer = norm_control.configure(
+            live_model,
+            optimizer,
+            config,
+            ConstantLRSchedule(rl_loop.train.get_lr(config, FLAGS.gen)),
+            is_gpu,
+            FLAGS.gen,
+            batch_num,
+            FLAGS.models_dir,
+            center1_rate=center1_rate,
+        )
     logging.info(f"Using Train Dataset: {FLAGS.chunk_path}")
     logging.info(f"Using Val Dataset: {FLAGS.val_ds_path}")
     logging.info(f"Using Model Checkpoint: {live_model_path}")
     logging.info(f"Using SWA Model: {swa_model_path}")
     val_ds = ChunkDataset(FLAGS.val_ds_path, config.batch_size)
-
-    with open(FLAGS.batch_num_path, "r") as f:  # assumes file is already created.
-        batch_num = int(f.read())
 
     logging.info(
         f"Model Path: {live_model_path}, Training on Chunk: {FLAGS.chunk_path}"
@@ -123,6 +195,8 @@ def main(_):
         batch_num=batch_num,
         chunk_size=FLAGS.chunk_size,
     )
+    if norm_control.enabled(center1_rate):
+        norm_control.log_norms(live_model, optimizer, FLAGS.next_gen)
     save_model(live_model, live_model_path, optimizer=optimizer)
 
     # save live checkpoint
