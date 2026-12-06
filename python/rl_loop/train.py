@@ -29,10 +29,59 @@ def get_ss_timestamps(num_batches):
     return [(i + 1) * interval for i in range(num_snapshots)]
 
 
+# Sample-based LR warmup over the first 2M samples: (samples below, LR multiplier).
+_LR_WARMUP = (
+    (250_000, 1.0 / 20.0),
+    (500_000, 1.0 / 14.0),
+    (750_000, 1.0 / 10.0),
+    (1_000_000, 1.0 / 7.0),
+    (1_250_000, 1.0 / 5.0),
+    (1_500_000, 1.0 / 3.0),
+    (1_750_000, 1.0 / 2.0),
+    (2_000_000, 1.0 / 1.4),
+)
+
+
+def lr_warmup_scale(samples: int) -> float:
+    for limit, scale in _LR_WARMUP:
+        if samples < limit:
+            return scale
+    return 1.0
+
+
+class WarmupLRSchedule:
+    """LR = base_lr x lr_warmup_scale(samples trained so far).
+
+    The optimizer calls the schedule with its own step counter, which does not
+    survive a restart, so samples are counted from the global `batch_num` at
+    the start of this gen plus the steps taken since `step0` (the optimizer's
+    counter at that point; set after the optimizer exists)."""
+
+    def __init__(self, base_lr: float, batch_num: int, batch_size: int):
+        self.base_lr = base_lr
+        self.batch_num = batch_num
+        self.batch_size = batch_size
+        self.step0 = None
+
+    def __call__(self, step=None):
+        local = 0 if self.step0 is None or step is None else max(0, step - self.step0)
+        samples = (self.batch_num + local) * self.batch_size
+        return self.base_lr * lr_warmup_scale(samples)
+
+    def info(self) -> str:
+        return (
+            f"sample warmup x base {self.base_lr} from batch {self.batch_num} "
+            f"(now x{lr_warmup_scale(self.batch_num * self.batch_size):.4g})"
+        )
+
+
 def get_lr(config: RunConfig, model_gen: int) -> float:
-    warmup_t = min(
-        1.0, max(0.0, (model_gen - config.start_gen) / config.lr_growth_window)
-    )
+    if config.lr_warmup or config.lr_growth_window <= 0:
+        warmup_t = 1.0  # no per-gen growth window
+    else:
+        warmup_t = min(
+            1.0, max(0.0, (model_gen - config.start_gen) / config.lr_growth_window)
+        )
     lr_scale = 0.1 + 0.9 * warmup_t
 
     lr = config.lr
@@ -82,7 +131,10 @@ def train_one_gen(
         return [(i + 1) * interval for i in range(num_snapshots)]
 
     batch_size = config.batch_size
-    lr_schedule = ConstantLRSchedule(get_lr(config, model_gen))
+    if config.lr_warmup:
+        lr_schedule = WarmupLRSchedule(get_lr(config, model_gen), batch_num, batch_size)
+    else:
+        lr_schedule = ConstantLRSchedule(get_lr(config, model_gen))
 
     # `num_workers=0` would block the GPU on single-threaded tfrecord
     # decompression — 60% of step time on b8c128tfmr / RTX 5090. Empirically
@@ -90,7 +142,10 @@ def train_one_gen(
     # over-subscribing small boxes. See profile_workers_sweep.py for the
     # measurement.
     num_workers = min(8, max(1, multiprocessing.cpu_count() // 2))
-    ds = ChunkDataset(chunk_path, batch_size, num_workers=num_workers)
+    # drop_last: every training step is exactly `batch_size`. A partial last batch per worker
+    # gave a new shape almost every gen, and cudagraph trees recorded + kept new graphs for
+    # each one (GPU memory grew until OOM). Drops < num_workers*batch_size samples per gen.
+    ds = ChunkDataset(chunk_path, batch_size, num_workers=num_workers, drop_last=True)
     num_batches = len(ds)
 
     logging.info(f"Batch Size: {batch_size}")
@@ -103,6 +158,8 @@ def train_one_gen(
         live_model, config, lr_schedule, is_gpu, loaded_state=optimizer
     )
     inner_optimizer = getattr(optimizer, "inner_optimizer", optimizer)
+    if isinstance(lr_schedule, WarmupLRSchedule):
+        lr_schedule.step0 = inner_optimizer._global_step
     if isinstance(inner_optimizer, backend_shim.ConvMuon):
         logging.info(
             f"Using ConvMuon Optimizer"
