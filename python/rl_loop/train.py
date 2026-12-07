@@ -148,8 +148,13 @@ def train_one_gen(
     # gen, and cudagraph trees recorded + kept new graphs for each one (GPU memory grew until
     # OOM). Drops < num_workers*batch_size samples per gen. The per-gen subprocess
     # (train_one_gen.py, self-play) exits after each gen, so it keeps every sample.
+    # `chunk_size` is the chunk's record count (the shuffler's .size file).
     ds = ChunkDataset(
-        chunk_path, batch_size, num_workers=num_workers, drop_last=drop_last
+        chunk_path,
+        batch_size,
+        num_workers=num_workers,
+        drop_last=drop_last,
+        num_records=chunk_size,
     )
     num_batches = len(ds)
 

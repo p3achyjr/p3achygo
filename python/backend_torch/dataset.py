@@ -53,6 +53,19 @@ def _count_records(path: str) -> int:
     return sum(1 for _ in _tfreader.tfrecord_iterator(path, compression_type="zlib"))
 
 
+def _sidecar_count(path: str) -> int | None:
+    """Record count from the shuffler's `chunk_NNNN.size` file next to
+    `chunk_NNNN.tfrecord.zz`, or None if there is none."""
+    suffix = ".tfrecord.zz"
+    if not path.endswith(suffix):
+        return None
+    try:
+        with open(path[: -len(suffix)] + ".size") as f:
+            return int(f.read().strip())
+    except (OSError, ValueError):
+        return None
+
+
 def iter_records(path: str):
     """Yield per-record 20-tuples (numpy) without batching."""
     for view in _tfreader.tfrecord_iterator(path, compression_type="zlib"):
@@ -68,7 +81,12 @@ class ChunkDataset:
 
     Tensors are moved to `device` (default: cuda if available, else cpu)
     before being yielded, mirroring TF's auto-placement behavior so consumers
-    can stay device-agnostic.
+    can stay device-agnostic. With CUDA the loader pins host memory and the
+    copy is non-blocking, so it overlaps queued GPU work.
+
+    `num_records`: the chunk's record count when the caller knows it (chunk
+    metadata), so `len()` need not decompress the whole chunk. Otherwise
+    `len()` reads the shuffler's `.size` sidecar if present, else scans.
     """
 
     def __init__(
@@ -79,6 +97,7 @@ class ChunkDataset:
         num_workers: int = 0,
         device=None,
         drop_last: bool = False,
+        num_records: int | None = None,
     ):
         self._path = path
         self._batch_size = batch_size
@@ -87,15 +106,17 @@ class ChunkDataset:
             if device is not None
             else ("cuda" if torch.cuda.is_available() else "cpu")
         )
+        self._pin = torch.device(self._device).type == "cuda"
         self._impl = torch.utils.data.DataLoader(
             _ChunkIterableDataset(path),
             batch_size=batch_size,
             num_workers=num_workers,
             drop_last=drop_last,
+            pin_memory=self._pin,
         )
         self._num_workers = num_workers
         self._drop_last = drop_last
-        self._num_records: int | None = None
+        self._num_records: int | None = num_records
 
     @property
     def path(self) -> str:
@@ -107,10 +128,15 @@ class ChunkDataset:
 
     def __iter__(self):
         device = self._device
+        nb = self._pin
         for batch in self._impl:
-            yield tuple(t.to(device) if hasattr(t, "to") else t for t in batch)
+            yield tuple(
+                t.to(device, non_blocking=nb) if hasattr(t, "to") else t for t in batch
+            )
 
     def __len__(self) -> int:
+        if self._num_records is None:
+            self._num_records = _sidecar_count(self._path)
         if self._num_records is None:
             self._num_records = _count_records(self._path)
         n, b = self._num_records, self._batch_size

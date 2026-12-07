@@ -208,7 +208,9 @@ def train_step(
     # norm in fp32 and stashes it on `last_grad_norm` — read it back, no
     # second fp32 reduction needed.
     optimizer.apply()  # GradScaler reads param.grad; takes no args
-    grad_norm = float(getattr(optimizer, "last_grad_norm", 0.0))
+    # Device tensor (or 0.0): no host sync here; the train loop reads it back
+    # with the losses at its log interval.
+    grad_norm = getattr(optimizer, "last_grad_norm", 0.0)
 
     return TrainStepResult(
         predictions=predictions,

@@ -48,8 +48,90 @@ _LOSS_FIELDS = (
 # (scaler halves on each detection — repeated halving = persistent issue).
 _scale_state = {"last_scale": None, "halvings_in_a_row": 0}
 
+# Per-step stats are read back to the host at least this often (the train loop
+# also flushes at every log interval and at the end of the dataset).
+_MAX_DEFERRED_STEPS = 1000
 
-def _check_finite(batch_num: int, result, optimizer) -> None:
+
+class _DeferredStepStats:
+    """Per-step loss scalars, grad norm and the optimizer's found_inf flag, kept
+    as device tensors and read back to the host in one transfer at `flush()`.
+
+    Reading them every step (`float()` on a CUDA tensor) blocks the CPU until
+    the GPU has drained its queue, so the GPU then idles while the CPU launches
+    the next step. `flush()` replays the same per-step checks and loss tracking
+    in step order, so the tracked losses are unchanged; a non-finite alert is
+    printed at the next flush (with its own batch number) instead of at that
+    step. Also passes the number of device-side skipped steps to the
+    optimizer's `reconcile_skipped_steps`.
+    """
+
+    def __init__(self):
+        self._steps = []
+
+    def __len__(self):
+        return len(self._steps)
+
+    def add(self, batch_num: int, result, optimizer) -> None:
+        def det(v):
+            return v.detach() if hasattr(v, "detach") else v
+
+        losses = [det(getattr(result, name, None)) for name in _LOSS_FIELDS]
+        grad_norm = det(getattr(result, "grad_norm", None))
+        found_inf = det(getattr(optimizer, "last_found_inf", None))
+        self._steps.append((batch_num, losses, grad_norm, found_inf))
+
+    def flush(self, losses_train: "LossTracker", optimizer) -> None:
+        if not self._steps:
+            return
+        flat = []
+        for _, losses, grad_norm, found_inf in self._steps:
+            flat.extend(losses)
+            flat.append(grad_norm)
+            flat.append(found_inf)
+        values = _to_host_floats(flat)
+        width = len(_LOSS_FIELDS) + 2
+        n_skipped = 0
+        for i, (batch_num, _, _, found_inf) in enumerate(self._steps):
+            row = values[i * width : (i + 1) * width]
+            step = _HostStepResult(
+                grad_norm=row[-2], **dict(zip(_LOSS_FIELDS, row[: len(_LOSS_FIELDS)]))
+            )
+            skipped = None if found_inf is None else row[-1] > 0
+            n_skipped += bool(skipped)
+            _check_finite(batch_num, step, optimizer, skipped=skipped)
+            losses_train.update_losses(step)
+        self._steps = []
+        if n_skipped and hasattr(optimizer, "reconcile_skipped_steps"):
+            optimizer.reconcile_skipped_steps(n_skipped)
+
+
+class _HostStepResult:
+    """Host-side (float) view of a TrainStepResult's scalar fields; any other
+    field reads as None."""
+
+    def __init__(self, **fields):
+        self.__dict__.update(fields)
+
+    def __getattr__(self, name):
+        return None
+
+
+def _to_host_floats(xs: list) -> list:
+    """float() of each entry (None stays None). CUDA tensors are stacked and
+    copied to the host in one transfer instead of one sync per value."""
+    out = list(xs)
+    cuda_idx = [i for i, x in enumerate(xs) if getattr(x, "is_cuda", False)]
+    if cuda_idx:
+        import torch
+
+        stacked = torch.stack([xs[i].float().reshape(()) for i in cuda_idx])
+        for i, v in zip(cuda_idx, stacked.tolist()):
+            out[i] = v
+    return [None if x is None else float(x) for x in out]
+
+
+def _check_finite(batch_num: int, result, optimizer, skipped=None) -> None:
     """Log unconditionally on any nan/inf signal in this step.
 
     Catches:
@@ -60,6 +142,9 @@ def _check_finite(batch_num: int, result, optimizer) -> None:
         and skipped the inner step) — silent failure mode that produced
         the b8c128tfmr / mish bug. We track halvings-in-a-row so the log
         line distinguishes a one-off probe-halving from a stuck loop.
+
+    `skipped`: this step's found_inf flag as a bool, when known; replaces
+    reading the scaler's scale (a host sync) for the halving check.
 
     Prints a single line per event; never raises.
     """
@@ -86,7 +171,18 @@ def _check_finite(batch_num: int, result, optimizer) -> None:
     # halving (> 1 step in a row) — a single halving on step 0 is the
     # normal scaler probe and not interesting.
     scaler = getattr(optimizer, "scaler", None)
-    if scaler is not None and hasattr(scaler, "get_scale"):
+    if skipped is not None:
+        # The step's own found_inf flag (read back by _DeferredStepStats): a
+        # skipped step is exactly a halving, without reading the scale.
+        if skipped:
+            _scale_state["halvings_in_a_row"] += 1
+            if _scale_state["halvings_in_a_row"] >= 2:
+                bad.append(
+                    f"scaler skipped step (halved {_scale_state['halvings_in_a_row']}× in a row)"
+                )
+        else:
+            _scale_state["halvings_in_a_row"] = 0
+    elif scaler is not None and hasattr(scaler, "get_scale"):
         try:
             cur_scale = float(scaler.get_scale())
         except Exception:
@@ -286,12 +382,15 @@ def train(
     )
 
     losses_train = LossTracker()
+    step_stats = _DeferredStepStats()
     local_batch_num = 0
     for _ in range(epochs):
         # train
         for batch_data in train_ds:
             backend_shim.step_begin()
             if save_path and save_interval and batch_num % save_interval == 0:
+                # Reconcile skipped-step counters before they are saved.
+                step_stats.flush(losses_train, optimizer)
                 save_model(model, optimizer, batch_num, save_path)
                 # Run validation on checkpoint save
                 if val_ds is not None:
@@ -355,9 +454,16 @@ def train(
                 optimizer,
             )
 
-            _check_finite(batch_num, result, optimizer)
-
-            losses_train.update_losses(result)
+            # Per-step checks and loss tracking run from device tensors read
+            # back in one batch at the log interval (see _DeferredStepStats).
+            # Without a device-side found_inf (TF, or a non-ConvMuon torch
+            # optimizer) the step already synced, so flush right away as before.
+            step_stats.add(batch_num, result, optimizer)
+            if (
+                getattr(optimizer, "last_found_inf", None) is None
+                or len(step_stats) >= _MAX_DEFERRED_STEPS
+            ):
+                step_stats.flush(losses_train, optimizer)
 
             local_batch_num += 1
             batch_num += 1
@@ -367,6 +473,7 @@ def train(
                 ss_manager.take_snapshot(model)
 
             if local_batch_num % log_interval == 0:
+                step_stats.flush(losses_train, optimizer)
                 log_train(
                     batch_num,
                     losses_train,
@@ -402,6 +509,7 @@ def train(
                         f"(max={math.log(362.0):.3f})"
                     )
 
+    step_stats.flush(losses_train, optimizer)
     if save_path:
         save_model(model, optimizer, batch_num, save_path)
         # Run validation on final checkpoint save
