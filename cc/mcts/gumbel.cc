@@ -296,7 +296,7 @@ GumbelResult GumbelEvaluator::SearchRoot(core::Probability& probability,
   const bool early_stopping_enabled = params.early_stopping_enabled;
   const bool over_search_enabled = params.over_search_enabled;
   const float tau = params.tau;
-  int num_rounds = std::max(log2(k), 1);
+  int num_rounds = params.flat ? 1 : std::max(log2(k), 1);
 
   if (root->state == TreeNodeState::kNew) {
     leaf_evaluator_.EvaluateRoot(probability, game, root, color_to_move);
@@ -401,7 +401,9 @@ GumbelResult GumbelEvaluator::SearchRoot(core::Probability& probability,
   // winner under sequential halving with no tree reuse.
   // = sum_r round(n / (num_rounds * k_r)) for each halving round r.
   int theoretical_winner_visits = 0;
-  {
+  if (params.flat) {
+    theoretical_winner_visits = std::round(float(n) / float(k));
+  } else {
     int k_tmp = k;
     while (k_tmp > 1) {
       theoretical_winner_visits +=
@@ -504,6 +506,7 @@ GumbelResult GumbelEvaluator::SearchRoot(core::Probability& probability,
 
     update_qtransform(k);
     std::sort(gmove_info, gmove_info + k, GumbelMoveInfoGreater);
+    if (params.flat) break;
     k /= 2;
   }
 
