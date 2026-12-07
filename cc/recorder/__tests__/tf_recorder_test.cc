@@ -1,5 +1,6 @@
 #include "cc/recorder/tf_recorder.h"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdio>
@@ -568,6 +569,132 @@ TEST_CASE("TfRecorder: mcts_value_dist encodes mcts value distribution") {
     if (i != 10 && i != 40) CHECK(decoded[i] == 0u);
   }
 
+  fs::remove_all(tmpdir);
+}
+
+// ---------------------------------------------------------------------------
+// SurpriseWeighting::kBanded.
+// ---------------------------------------------------------------------------
+std::vector<tensorflow::Example> RunBanded(
+    const std::string& dir, game::Game g,
+    const std::vector<MoveSearchRecord>& move_infos) {
+  auto rec =
+      TfRecorder::Create(dir, /*num_threads=*/1, /*gen=*/0,
+                         /*worker_id=*/"test", SurpriseWeighting::kBanded);
+  rec->RecordGame(/*thread_id=*/0, game::Board{}, g, move_infos);
+  rec->Flush();
+  return ReadExamples(dir);
+}
+
+MoveSearchRecord BandedRecord(int move_num, float kld, float root_q) {
+  return MoveSearchRecord::Builder()
+      .mcts_pi(MakePiForMove(move_num))
+      .move_trainable(true)
+      .root_q_outcome(root_q)
+      .root_score(0.0f)
+      .kld(kld)
+      .root(nullptr)
+      .mcts_value_dist({})
+      .move_stats(MoveSearchStats::Builder().build())
+      .build();
+}
+
+int Argmax(const PolicyArray& pi) {
+  return static_cast<int>(std::max_element(pi.begin(), pi.end()) - pi.begin());
+}
+
+TEST_CASE("TfRecorder banded: equal surprise writes each move once") {
+  char tmpl[] = "/tmp/tfrec_banded_eq_XXXXXX";
+  REQUIRE(mkdtemp(tmpl) != nullptr);
+  const std::string tmpdir = std::string(tmpl) + "/";
+  constexpr int kN = 40;
+  std::vector<MoveSearchRecord> infos;
+  for (int i = 0; i < kN; ++i) {
+    infos.push_back(BandedRecord(i, 0.3f, i < 20 ? 0.1f : 0.8f));
+  }
+  auto exs = RunBanded(tmpdir, MakePassGame(kN), infos);
+  CHECK(exs.size() == kN);
+  fs::remove_all(tmpdir);
+}
+
+TEST_CASE("TfRecorder banded: per-game ESS step flattens spiky surprise") {
+  // One band (all |v| .5). 4 of 40 moves have 300x the KL of the rest:
+  // untempered w ~ 0.5 + 0.5 * 9.7 -> capped 5 for the spikes. With the game
+  // ESS held >= .85 at mean weight 1, sum w^2 <= 40 / .85, which bounds each
+  // spike's weight below 2.4 -> at most 3 copies (floor + 1).
+  char tmpl[] = "/tmp/tfrec_banded_ess_XXXXXX";
+  REQUIRE(mkdtemp(tmpl) != nullptr);
+  const std::string tmpdir = std::string(tmpl) + "/";
+  constexpr int kN = 40;
+  std::vector<MoveSearchRecord> infos;
+  for (int i = 0; i < kN; ++i) {
+    infos.push_back(BandedRecord(i, i % 10 == 0 ? 3.0f : 0.01f, 0.5f));
+  }
+  auto exs = RunBanded(tmpdir, MakePassGame(kN), infos);
+  std::vector<int> copies(kN, 0);
+  for (const auto& ex : exs) copies[Argmax(DecodePi(ex))]++;
+  for (int i = 0; i < kN; i += 10) {
+    CHECK(copies[i] >= 1);
+    CHECK(copies[i] <= 3);
+  }
+  fs::remove_all(tmpdir);
+}
+
+TEST_CASE("TfRecorder banded: zero-surprise moves do not disable weighting") {
+  // One band (all |v| .5). Half of 80 moves have KL 0, half KL .3 -> r 0 / 2,
+  // untempered w .5 / 1.5 (ESS .8 < .85). The ESS step must land at .85
+  // (w ~ .58 / 1.42, ~23 / ~57 rows), not fall through to a = 0 where
+  // pow(0, 0) = 1 would make every weight 1 (40 / 40 rows).
+  char tmpl[] = "/tmp/tfrec_banded_zero_XXXXXX";
+  REQUIRE(mkdtemp(tmpl) != nullptr);
+  const std::string tmpdir = std::string(tmpl) + "/";
+  constexpr int kN = 80;
+  std::vector<MoveSearchRecord> infos;
+  for (int i = 0; i < kN; ++i) {
+    infos.push_back(BandedRecord(i, i % 2 ? 0.3f : 0.0f, 0.5f));
+  }
+  auto exs = RunBanded(tmpdir, MakePassGame(kN), infos);
+  int zero_rows = 0, surprise_rows = 0;
+  for (const auto& ex : exs) {
+    (Argmax(DecodePi(ex)) % 2 ? surprise_rows : zero_rows)++;
+  }
+  CHECK(zero_rows <= 33);
+  CHECK(surprise_rows >= 47);
+  fs::remove_all(tmpdir);
+}
+
+TEST_CASE("TfRecorder banded: surprise is relative to the value band") {
+  // Moves 0..39 at |v| .85 with small KL, moves 40..79 at |v| .1 with large
+  // KL. Within each band, odd moves have 10x the KL of
+  // even moves. Bands must remove the between-band KL gap (each band keeps
+  // ~its count) while odd moves outweigh even moves inside both bands.
+  char tmpl[] = "/tmp/tfrec_banded_rel_XXXXXX";
+  REQUIRE(mkdtemp(tmpl) != nullptr);
+  const std::string tmpdir = std::string(tmpl) + "/";
+  constexpr int kN = 80;
+  std::vector<MoveSearchRecord> infos;
+  for (int i = 0; i < kN; ++i) {
+    const bool hi_v = i < 40;
+    const float base = hi_v ? 0.02f : 0.5f;
+    infos.push_back(
+        BandedRecord(i, (i % 2) ? 10 * base : base, hi_v ? 0.85f : 0.1f));
+  }
+  auto exs = RunBanded(tmpdir, MakePassGame(kN), infos);
+  int hi_rows = 0, odd_hi = 0, even_hi = 0, odd_lo = 0, even_lo = 0;
+  for (const auto& ex : exs) {
+    const int m = Argmax(DecodePi(ex));
+    const bool hi_v = m < 40;
+    hi_rows += hi_v;
+    if (hi_v) {
+      (m % 2 ? odd_hi : even_hi)++;
+    } else {
+      (m % 2 ? odd_lo : even_lo)++;
+    }
+  }
+  CHECK(hi_rows >= 30);
+  CHECK(hi_rows <= 50);
+  CHECK(odd_hi > even_hi);
+  CHECK(odd_lo > even_lo);
   fs::remove_all(tmpdir);
 }
 

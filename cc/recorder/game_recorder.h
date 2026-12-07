@@ -37,9 +37,10 @@ class GameRecorder {
                               const std::string& b_name,
                               const std::string& w_name) = 0;
 
-  static std::unique_ptr<GameRecorder> Create(std::string path, int num_threads,
-                                              int flush_interval, int gen,
-                                              std::string worker_id);
+  static std::unique_ptr<GameRecorder> Create(
+      std::string path, int num_threads, int flush_interval, int gen,
+      std::string worker_id,
+      SurpriseWeighting surprise_weighting = SurpriseWeighting::kLegacy);
 
  protected:
   GameRecorder() = default;

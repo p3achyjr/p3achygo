@@ -9,6 +9,17 @@
 
 namespace recorder {
 
+// How a trainable move's frequency weight (number of copies written) is set.
+//  kLegacy: 0.5 + 0.5 * kld / game-mean kld.
+//  kBanded: trainable moves in a flush are split into kSurpriseGroups
+//    equal-count groups by |root_q_outcome|; r = kld / group-mean kld (removes
+//    the KL drop as values approach +-1). Per game,
+//    w = 0.5 + 0.5 r^a / game-mean(r^a), with a in [0, 1] the largest
+//    exponent keeping the game's effective sample size (sum w)^2 / (n sum w^2)
+//    >= kSurpriseMinEss (0.85); a = 1 when already above. Capped at
+//    kSurpriseMaxWeight.
+enum class SurpriseWeighting { kLegacy, kBanded };
+
 /*
  * Class responsible for recording games to TF examples.
  *
@@ -32,8 +43,9 @@ class TfRecorder {
   // Flushes all pending writes. Not thread safe.
   virtual void Flush() = 0;
 
-  static std::unique_ptr<TfRecorder> Create(std::string path, int num_threads,
-                                            int gen, std::string worker_id);
+  static std::unique_ptr<TfRecorder> Create(
+      std::string path, int num_threads, int gen, std::string worker_id,
+      SurpriseWeighting surprise_weighting = SurpriseWeighting::kLegacy);
 
  protected:
   TfRecorder() = default;

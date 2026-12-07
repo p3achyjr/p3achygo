@@ -1,6 +1,8 @@
 #include "cc/recorder/tf_recorder.h"
 
 #include <algorithm>
+#include <cmath>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <numeric>
@@ -40,6 +42,180 @@ std::vector<float> ComputePercentiles(std::vector<float> vals) {
   return out;
 }
 
+constexpr int kSurpriseGroups = 20;
+constexpr float kSurpriseMaxWeight = 5.0f;
+constexpr float kSurpriseMinEss = 0.85f;
+
+// Effective sample size of weights w as a fraction of their count:
+// (sum w)^2 / (n sum w^2).
+double EssFrac(const std::vector<float>& w) {
+  double s = 0, s2 = 0;
+  for (float x : w) {
+    s += x;
+    s2 += static_cast<double>(x) * x;
+  }
+  return s2 > 0 ? s * s / (static_cast<double>(w.size()) * s2) : 1.0;
+}
+
+// w = 0.5 + 0.5 r^a / mean(r^a) over one game's moves (mean 1).
+// r is floored at kSurpriseMinR so r^a is continuous at a = 0 (pow(0, 0) = 1
+// would let a game with >~41% zero-surprise moves fall through the ESS
+// bisection to a = 0, i.e. all weights 1).
+std::vector<float> GameWeights(const std::vector<float>& r, double a) {
+  constexpr float kSurpriseMinR = 1e-6f;
+  std::vector<double> y(r.size());
+  double mean = 0;
+  for (size_t j = 0; j < r.size(); ++j) {
+    y[j] = std::pow(static_cast<double>(std::max(r[j], kSurpriseMinR)), a);
+    mean += y[j];
+  }
+  mean /= static_cast<double>(r.size());
+  std::vector<float> w(r.size(), 1.0f);
+  if (mean > 0) {
+    for (size_t j = 0; j < r.size(); ++j) {
+      w[j] = static_cast<float>(0.5 + 0.5 * y[j] / mean);
+    }
+  }
+  return w;
+}
+
+// Largest a in [0, 1] (bisection) with EssFrac(GameWeights(r, a)) >=
+// kSurpriseMinEss; a = 0 gives all weights 1 (ESS 1).
+std::vector<float> TemperedGameWeights(const std::vector<float>& r) {
+  if (EssFrac(GameWeights(r, 1.0)) >= kSurpriseMinEss) {
+    return GameWeights(r, 1.0);
+  }
+  double lo = 0.0, hi = 1.0;
+  for (int it = 0; it < 40; ++it) {
+    const double mid = 0.5 * (lo + hi);
+    if (EssFrac(GameWeights(r, mid)) >= kSurpriseMinEss) {
+      lo = mid;
+    } else {
+      hi = mid;
+    }
+  }
+  return GameWeights(r, lo);
+}
+
+// Caps weights at kSurpriseMaxWeight, rescaling to keep the mean, until no
+// weight exceeds the cap.
+void CapWeights(std::vector<float>& w) {
+  for (int it = 0; it < 20; ++it) {
+    if (w.empty() ||
+        *std::max_element(w.begin(), w.end()) <= kSurpriseMaxWeight + 1e-6f) {
+      return;
+    }
+    double sum_before = 0, sum = 0;
+    for (float& x : w) {
+      sum_before += x;
+      x = std::min(x, kSurpriseMaxWeight);
+      sum += x;
+    }
+    for (float& x : w) x = static_cast<float>(x * sum_before / sum);
+  }
+}
+
+struct SurpriseGroupStats {
+  int count;
+  float v_max;  // largest |root_q_outcome| in the group
+  float mean_kld;
+  float max_kld;
+  float max_r;  // largest kld / mean_kld in the group
+};
+
+struct SurpriseWeightResult {
+  // Frequency weight of every move of every game (0 for non-trainable moves),
+  // indexed [game][move].
+  std::vector<std::vector<float>> weights;
+  std::vector<SurpriseGroupStats> groups;  // kBanded only.
+};
+
+SurpriseWeightResult SurpriseWeights(
+    const std::vector<const std::vector<MoveSearchRecord>*>& games,
+    SurpriseWeighting mode) {
+  SurpriseWeightResult res;
+  std::vector<std::vector<float>>& out = res.weights;
+  out.resize(games.size());
+  if (mode == SurpriseWeighting::kLegacy) {
+    for (size_t g = 0; g < games.size(); ++g) {
+      const auto& mi = *games[g];
+      float kld_sum = 0;
+      int n = 0;
+      for (const auto& m : mi) {
+        if (m.move_trainable) {
+          kld_sum += m.kld;
+          ++n;
+        }
+      }
+      const float avg_kld = n > 0 ? kld_sum / n : 0.0f;
+      out[g].assign(mi.size(), 0.0f);
+      for (size_t i = 0; i < mi.size(); ++i) {
+        if (!mi[i].move_trainable) continue;
+        out[g][i] =
+            avg_kld == 0.0f ? 1.0f : 0.5f + 0.5f * (mi[i].kld / avg_kld);
+      }
+    }
+    return res;
+  }
+
+  // kBanded. Flatten trainable moves of the whole flush.
+  struct Item {
+    int g, i;
+    float v, kld;
+  };
+  std::vector<Item> items;
+  for (size_t g = 0; g < games.size(); ++g) {
+    const auto& mi = *games[g];
+    out[g].assign(mi.size(), 0.0f);
+    for (size_t i = 0; i < mi.size(); ++i) {
+      if (!mi[i].move_trainable) continue;
+      items.push_back({static_cast<int>(g), static_cast<int>(i),
+                       std::abs(mi[i].root_q_outcome), mi[i].kld});
+    }
+  }
+  if (items.empty()) return res;
+  std::vector<int> order(items.size());
+  std::iota(order.begin(), order.end(), 0);
+  std::stable_sort(order.begin(), order.end(),
+                   [&](int a, int b) { return items[a].v < items[b].v; });
+  const int n = static_cast<int>(items.size());
+  const int num_groups = std::min(kSurpriseGroups, n);
+  std::vector<int> group(n);
+  std::vector<double> sum(num_groups, 0.0);
+  res.groups.assign(num_groups, SurpriseGroupStats{});
+  for (int rank = 0; rank < n; ++rank) {
+    const int k = static_cast<int>(static_cast<int64_t>(rank) * num_groups / n);
+    const Item& it = items[order[rank]];
+    group[order[rank]] = k;
+    sum[k] += it.kld;
+    SurpriseGroupStats& gs = res.groups[k];
+    ++gs.count;
+    gs.v_max = std::max(gs.v_max, it.v);
+    gs.max_kld = std::max(gs.max_kld, it.kld);
+  }
+  for (int k = 0; k < num_groups; ++k) {
+    SurpriseGroupStats& gs = res.groups[k];
+    gs.mean_kld = static_cast<float>(sum[k] / std::max(1, gs.count));
+    gs.max_r = gs.mean_kld > 0 ? gs.max_kld / gs.mean_kld : 1.0f;
+  }
+  std::vector<std::vector<float>> game_r(games.size());
+  std::vector<std::vector<int>> game_i(games.size());
+  for (int j = 0; j < n; ++j) {
+    const SurpriseGroupStats& gs = res.groups[group[j]];
+    const float r = gs.mean_kld > 0 ? items[j].kld / gs.mean_kld : 1.0f;
+    game_r[items[j].g].push_back(r);
+    game_i[items[j].g].push_back(items[j].i);
+  }
+  for (size_t g = 0; g < games.size(); ++g) {
+    const std::vector<float>& r = game_r[g];
+    if (r.empty()) continue;
+    std::vector<float> w = TemperedGameWeights(r);
+    CapWeights(w);
+    for (size_t j = 0; j < w.size(); ++j) out[g][game_i[g][j]] = w[j];
+  }
+  return res;
+}
+
 using namespace ::game;
 
 using ::data::RecordWriter;
@@ -58,7 +234,7 @@ inline int Timestamp() {
 class TfRecorderImpl final : public TfRecorder {
  public:
   TfRecorderImpl(std::string path, int num_threads, int gen,
-                 std::string worker_id);
+                 std::string worker_id, SurpriseWeighting surprise_weighting);
   ~TfRecorderImpl() = default;
 
   // Disable Copy and Move.
@@ -83,6 +259,7 @@ class TfRecorderImpl final : public TfRecorder {
   const int num_threads_;
   const int gen_;
   const std::string worker_id_;
+  const SurpriseWeighting surprise_weighting_;
 
   std::array<std::vector<Record>, constants::kMaxNumThreads> thread_records_;
   std::array<int, constants::kMaxNumThreads> thread_game_counts_;
@@ -91,11 +268,13 @@ class TfRecorderImpl final : public TfRecorder {
 };
 
 TfRecorderImpl::TfRecorderImpl(std::string path, int num_threads, int gen,
-                               std::string worker_id)
+                               std::string worker_id,
+                               SurpriseWeighting surprise_weighting)
     : path_(path),
       num_threads_(num_threads),
       gen_(gen),
       worker_id_(worker_id),
+      surprise_weighting_(surprise_weighting),
       thread_game_counts_{},
       batch_num_(0) {}
 
@@ -117,6 +296,17 @@ void TfRecorderImpl::Flush() {
   std::vector<std::string> tf_examples;
   std::vector<MoveSearchStats> all_move_stats;
   std::vector<float> all_freq_weights;
+  // Frequency weights for every game in this flush, in iteration order.
+  std::vector<const std::vector<MoveSearchRecord>*> flush_games;
+  for (int thread_id = 0; thread_id < num_threads_; ++thread_id) {
+    for (const auto& record : thread_records_[thread_id]) {
+      flush_games.push_back(&record.move_infos);
+    }
+  }
+  const SurpriseWeightResult surprise =
+      SurpriseWeights(flush_games, surprise_weighting_);
+  const std::vector<std::vector<float>>& freq_weights = surprise.weights;
+  int record_idx = -1;
   for (int thread_id = 0; thread_id < num_threads_; ++thread_id) {
     std::vector<Record>& records = thread_records_[thread_id];
     if (records.empty()) {
@@ -124,6 +314,8 @@ void TfRecorderImpl::Flush() {
     }
 
     for (const auto& record : records) {
+      ++record_idx;
+      const std::vector<float>& game_weights = freq_weights[record_idx];
       // Replay game from beginning. We do not store full board positions in
       // `Game` because MCTS performs many copies of `Game` objects.
       const Game& game = record.game;
@@ -218,9 +410,8 @@ void TfRecorderImpl::Flush() {
           std::string data;
           example.SerializeToString(&data);
 
-          // Policy surprise weighting.
-          const float freq_weight =
-              avg_kld == 0.0f ? 1.0 : (0.5F + 0.5F * (move_info.kld / avg_kld));
+          // Policy surprise weighting (see SurpriseWeighting).
+          const float freq_weight = game_weights[move_num];
           for (int i = 0; i < std::floor(freq_weight); ++i) {
             tf_examples.push_back(data);
           }
@@ -235,7 +426,8 @@ void TfRecorderImpl::Flush() {
         board.PlayMove(move.loc, move.color);
       }
 
-      for (const auto& move_info : move_infos) {
+      for (size_t i = 0; i < move_infos.size(); ++i) {
+        const auto& move_info = move_infos[i];
         // Skip policy-sampled moves (no real search). visit_count == 1
         // means the root was evaluated but no Gumbel search was run, so
         // stats are not meaningful.
@@ -243,8 +435,12 @@ void TfRecorderImpl::Flush() {
         if (!s.sampled_raw_policy && s.visit_count > 1.0f) {
           all_move_stats.push_back(s);
           const float freq_weight =
-              avg_kld == 0.0f ? 1.0f
-                              : (0.5f + 0.5f * (move_info.kld / avg_kld));
+              move_info.move_trainable ? game_weights[i]
+              : surprise_weighting_ == SurpriseWeighting::kLegacy
+                  ? (avg_kld == 0.0f
+                         ? 1.0f
+                         : (0.5f + 0.5f * (move_info.kld / avg_kld)))
+                  : 1.0f;
           all_freq_weights.push_back(freq_weight);
         }
       }
@@ -457,6 +653,19 @@ void TfRecorderImpl::Flush() {
       sel_mult_count > 0 ? sel_mult_sum / sel_mult_count : 1.0f;
   absl::FPrintF(stats_file, "sel_mult_mean=%f\n", sel_mult_mean);
 
+  // Banded surprise weighting: per-|value| group stats (comment lines, so the
+  // stats parsers skip them).
+  if (!surprise.groups.empty()) {
+    absl::FPrintF(stats_file,
+                  "# surprise_group k count v_max mean_kld max_kld max_r\n");
+    for (size_t k = 0; k < surprise.groups.size(); ++k) {
+      const auto& g = surprise.groups[k];
+      absl::FPrintF(stats_file, "# surprise_group %d %d %.5f %.6f %.6f %.3f\n",
+                    static_cast<int>(k), g.count, g.v_max, g.mean_kld,
+                    g.max_kld, g.max_r);
+    }
+  }
+
   fclose(stats_file);
 
   // Update metadata fields.
@@ -467,8 +676,10 @@ void TfRecorderImpl::Flush() {
 }  // namespace
 
 /* static */ std::unique_ptr<TfRecorder> TfRecorder::Create(
-    std::string path, int num_threads, int gen, std::string worker_id) {
-  return std::make_unique<TfRecorderImpl>(path, num_threads, gen, worker_id);
+    std::string path, int num_threads, int gen, std::string worker_id,
+    SurpriseWeighting surprise_weighting) {
+  return std::make_unique<TfRecorderImpl>(path, num_threads, gen, worker_id,
+                                          surprise_weighting);
 }
 
 }  // namespace recorder
