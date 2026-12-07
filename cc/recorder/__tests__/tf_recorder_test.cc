@@ -640,6 +640,29 @@ TEST_CASE("TfRecorder banded: per-game ESS step flattens spiky surprise") {
   fs::remove_all(tmpdir);
 }
 
+TEST_CASE("TfRecorder banded: zero-surprise moves do not disable weighting") {
+  // One band (all |v| .5). Half of 80 moves have KL 0, half KL .3 -> r 0 / 2,
+  // untempered w .5 / 1.5 (ESS .8 < .85). The ESS step must land at .85
+  // (w ~ .58 / 1.42, ~23 / ~57 rows), not fall through to a = 0 where
+  // pow(0, 0) = 1 would make every weight 1 (40 / 40 rows).
+  char tmpl[] = "/tmp/tfrec_banded_zero_XXXXXX";
+  REQUIRE(mkdtemp(tmpl) != nullptr);
+  const std::string tmpdir = std::string(tmpl) + "/";
+  constexpr int kN = 80;
+  std::vector<MoveSearchRecord> infos;
+  for (int i = 0; i < kN; ++i) {
+    infos.push_back(BandedRecord(i, i % 2 ? 0.3f : 0.0f, 0.5f));
+  }
+  auto exs = RunBanded(tmpdir, MakePassGame(kN), infos);
+  int zero_rows = 0, surprise_rows = 0;
+  for (const auto& ex : exs) {
+    (Argmax(DecodePi(ex)) % 2 ? surprise_rows : zero_rows)++;
+  }
+  CHECK(zero_rows <= 33);
+  CHECK(surprise_rows >= 47);
+  fs::remove_all(tmpdir);
+}
+
 TEST_CASE("TfRecorder banded: surprise is relative to the value band") {
   // Moves 0..39 at |v| .85 with small KL, moves 40..79 at |v| .1 with large
   // KL. Within each band, odd moves have 10x the KL of

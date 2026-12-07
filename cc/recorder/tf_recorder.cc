@@ -58,11 +58,15 @@ double EssFrac(const std::vector<float>& w) {
 }
 
 // w = 0.5 + 0.5 r^a / mean(r^a) over one game's moves (mean 1).
+// r is floored at kSurpriseMinR so r^a is continuous at a = 0 (pow(0, 0) = 1
+// would let a game with >~41% zero-surprise moves fall through the ESS
+// bisection to a = 0, i.e. all weights 1).
 std::vector<float> GameWeights(const std::vector<float>& r, double a) {
+  constexpr float kSurpriseMinR = 1e-6f;
   std::vector<double> y(r.size());
   double mean = 0;
   for (size_t j = 0; j < r.size(); ++j) {
-    y[j] = std::pow(static_cast<double>(std::max(r[j], 0.0f)), a);
+    y[j] = std::pow(static_cast<double>(std::max(r[j], kSurpriseMinR)), a);
     mean += y[j];
   }
   mean /= static_cast<double>(r.size());
