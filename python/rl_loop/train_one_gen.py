@@ -19,6 +19,7 @@ from backend_shim import (
 import rl_loop.model_utils as model_utils
 import rl_loop.train
 import rl_loop.config
+import rl_loop.norm_control as norm_control
 
 from absl import app, flags, logging
 from pathlib import Path
@@ -97,16 +98,28 @@ def main(_):
             "This should only happen for model_0000."
         )
     swa_model = load_model(swa_model_path)
+    with open(FLAGS.batch_num_path, "r") as f:  # assumes file is already created.
+        batch_num = int(f.read())
+    norm_control.check_loaded(live_model)
+    norm_control.enable_brn(live_model, config.batch_size, batch_num)
     # Apply backend-specific training-time transforms (no-op on TF).
     live_model = compile_for_training(live_model)
+    if norm_control.enabled():
+        optimizer = norm_control.configure(
+            live_model,
+            optimizer,
+            config,
+            ConstantLRSchedule(rl_loop.train.get_lr(config, FLAGS.gen)),
+            is_gpu,
+            FLAGS.gen,
+            batch_num,
+            FLAGS.models_dir,
+        )
     logging.info(f"Using Train Dataset: {FLAGS.chunk_path}")
     logging.info(f"Using Val Dataset: {FLAGS.val_ds_path}")
     logging.info(f"Using Model Checkpoint: {live_model_path}")
     logging.info(f"Using SWA Model: {swa_model_path}")
     val_ds = ChunkDataset(FLAGS.val_ds_path, config.batch_size)
-
-    with open(FLAGS.batch_num_path, "r") as f:  # assumes file is already created.
-        batch_num = int(f.read())
 
     logging.info(
         f"Model Path: {live_model_path}, Training on Chunk: {FLAGS.chunk_path}"
@@ -123,6 +136,8 @@ def main(_):
         batch_num=batch_num,
         chunk_size=FLAGS.chunk_size,
     )
+    if norm_control.enabled():
+        norm_control.log_norms(live_model, optimizer, FLAGS.next_gen)
     save_model(live_model, live_model_path, optimizer=optimizer)
 
     # save live checkpoint

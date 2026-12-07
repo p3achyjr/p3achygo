@@ -51,11 +51,17 @@ WdTag = Tuple[str, float]
 # that historically read `ConvMuon._WD_SCALE`.
 _WD_SCALE = {
     "gamma": 0.1,
-    "beta": 1e-3,
-    "body_bias": 1e-2,
-    "head_bias": 1e-2,
+    # 2026-11-30: every beta and bias is in a no-decay group (noreg / input_noreg /
+    # output_noreg, WD ~1e-6, i.e. none). Were 1e-3 / 1e-2 / 1e-2.
+    "beta": 0.0,
+    "body_bias": 0.0,
+    "head_bias": 0.0,
     "qkvo": 0.5,
     "rope_theta": 0.0,
+    # RMSNorm gains (transformer attn/ffn `.rms.weight`): no weight decay; every "norm"
+    # param of the transformer blocks is in the `noreg` group. Before 2026-11-30 they fell
+    # through to the 1-D default (full AdamW WD toward 0) and decayed to ~0.2-0.3.
+    "norm_gain": 0.0,
 }
 
 
@@ -177,6 +183,8 @@ def _wd_category(name: str, is_bn: bool) -> Optional[str]:
     - torch native: `transformer_attn.{Q,K,V,O}.weight`
     """
     n = name.lower()
+    if n.endswith(".rms.weight"):
+        return "norm_gain"
     if is_bn:
         if n.endswith(".weight"):
             return "gamma"
@@ -428,6 +436,27 @@ class ConvMuon(Optimizer):
         self._global_step = 0
         self._lr_schedule = None
         self.last_grad_norm: float = 0.0
+        # Norm control, off by default; see configure_norm_control().
+        self._adaptive_params: list = []
+        self._adaptive_ids: set = set()
+        self._adaptive_baseline: Optional[float] = None
+        self._adaptive_every = 50
+        self._adaptive_scale = 1.0
+        self.last_norm_ratio: Optional[float] = None
+        # Weight-decay group extras (configure_norm_control): the adaptive ratio is
+        # measured on `_adaptive_measure_params` (the "normal" group) and applied to
+        # `_adaptive_ids`; the input layers get their own ratio/baseline; output
+        # (head) params get decay without LR scaling and without adaptive scale.
+        self._adaptive_measure_params: list = []
+        self._input_params: list = []
+        self._input_ids: set = set()
+        self._input_baseline: Optional[float] = None
+        self._input_scale = 1.0
+        self.last_input_norm_ratio: Optional[float] = None
+        self._no_lr_scale_ids: set = set()
+        self._center1_params: list = []
+        self._center1_ids: set = set()
+        self._center1_wd = False
 
         # Default any unmapped param to ("muon", 1.0) so out-of-band uses
         # (e.g. unit tests that pass a single Parameter without going through
@@ -445,7 +474,104 @@ class ConvMuon(Optimizer):
     def _wd_for(self, param: Tensor) -> float:
         kind, factor = self._wd_factors[id(param)]
         base = self._base_muon_wd if kind == "muon" else self._base_adam_wd
-        return base * factor
+        wd = base * factor
+        if id(param) in self._adaptive_ids:
+            wd *= self._adaptive_scale
+        if id(param) in self._input_ids:
+            wd *= self._input_scale
+        return wd
+
+    def _wd_lr_scale(self, param: Tensor, lr_scale: float) -> float:
+        """The "output" group decay is not LR-scaled."""
+        return 1.0 if id(param) in self._no_lr_scale_ids else lr_scale
+
+    def configure_norm_control(
+        self,
+        adaptive_params=(),
+        baseline_norm: Optional[float] = None,
+        every: int = 50,
+        center1_params=(),
+        center1_wd_factor: float = 0.0,
+        noreg_params=(),
+        adaptive_measure_params=None,
+        input_params=(),
+        input_baseline: Optional[float] = None,
+        input_wd_factor: float = 2.0 / 3.0,
+        output_params=(),
+        output_center1_params=(),
+        output_wd_factor: float = 0.004 / 0.009,
+    ):
+        """Norm control (both parts off unless given).
+
+        Adaptive WD: every `every` steps, ratio = ||adaptive_params|| / baseline_norm
+        and the decay of those params is multiplied by 2^(2 tanh(3 ln ratio))
+        (adaptive weight decay), pulling the norm back to the baseline.
+
+        Center-1 gamma weight decay (center1_wd_factor > 0; `center1_params`
+        ignored otherwise): `center1_params` (AdamW path only) get the
+        ordinary decoupled decay at `center1_wd_factor` x the muon base WD,
+        with the same LR scaling and, when adaptive WD is on, the same adaptive
+        multiplier, but decaying (p - 1) instead of p.
+
+        noreg_params get zero weight decay (the "noreg" group).
+
+        Per-group weight decay extras (all off unless given):
+          adaptive_measure_params: the set whose norm drives the adaptive ratio
+            (only the "normal" group); defaults to adaptive_params.
+            The multiplier still applies to adaptive_params (+ center-1 gammas).
+          input_params / input_baseline: "input" group: AdamW-path decay
+            x input_wd_factor (2/3) with its own adaptive ratio vs input_baseline.
+          output_params: "output" group: decay x output_wd_factor
+            (0.004/0.009 of the AdamW base), no LR scaling, no adaptive scale.
+          output_center1_params: output-group gammas, decayed toward 1.
+        """
+        self._adaptive_params = list(adaptive_params)
+        self._adaptive_ids = {id(p) for p in self._adaptive_params}
+        self._adaptive_baseline = baseline_norm
+        self._adaptive_every = max(1, int(every))
+        self._adaptive_scale = 1.0
+        self._center1_wd = center1_wd_factor > 0
+        self._center1_params = list(center1_params) if self._center1_wd else []
+        self._center1_ids = {id(p) for p in self._center1_params}
+        if self._center1_wd:
+            muon_ids = {
+                id(p)
+                for g in self.param_groups
+                if g["group"] == "muon"
+                for p in g["params"]
+            }
+            assert not (self._center1_ids & muon_ids), "center-1 WD is AdamW-path only"
+            for p in self._center1_params:
+                self._wd_factors[id(p)] = ("muon", float(center1_wd_factor))
+            if baseline_norm:
+                self._adaptive_ids |= self._center1_ids
+        for p in noreg_params:
+            self._wd_factors[id(p)] = (self._wd_factors[id(p)][0], 0.0)
+        self._adaptive_measure_params = (
+            list(adaptive_measure_params)
+            if adaptive_measure_params is not None
+            else list(self._adaptive_params)
+        )
+        self._input_params = list(input_params)
+        self._input_ids = (
+            {id(p) for p in self._input_params} if input_baseline else set()
+        )
+        self._input_baseline = input_baseline
+        self._input_scale = 1.0
+        for p in self._input_params:
+            self._wd_factors[id(p)] = ("adam", float(input_wd_factor))
+        self._no_lr_scale_ids = set()
+        for p in list(output_params) + list(output_center1_params):
+            self._wd_factors[id(p)] = ("adam", float(output_wd_factor))
+            self._no_lr_scale_ids.add(id(p))
+        if self._center1_wd:
+            self._center1_ids |= {id(p) for p in output_center1_params}
+
+    @torch.no_grad()
+    def params_norm(self, params) -> float:
+        return float(
+            torch.stack(torch._foreach_norm(list(params))).square().sum().sqrt()
+        )
 
     def _lr_scale(self, lr: float) -> float:
         if self._wd_lr_exponent is None or self._wd_lr_max is None:
@@ -601,6 +727,28 @@ class ConvMuon(Optimizer):
             lr = float(self._lr_schedule(self._global_step))
             for group in self.param_groups:
                 group["lr"] = self._group_lr(group, lr)
+        if (
+            self._adaptive_params
+            and self._adaptive_baseline
+            and (self._global_step % self._adaptive_every == 0)
+        ):
+            ratio = self.params_norm(
+                self._adaptive_measure_params or self._adaptive_params
+            ) / (self._adaptive_baseline + 1e-30)
+            self.last_norm_ratio = ratio
+            self._adaptive_scale = 2.0 ** (
+                2.0 * math.tanh(math.log(ratio + 1e-30) * 3.0)
+            )
+        if (
+            self._input_params
+            and self._input_baseline
+            and (self._global_step % self._adaptive_every == 0)
+        ):
+            ratio = self.params_norm(self._input_params) / (
+                self._input_baseline + 1e-30
+            )
+            self.last_input_norm_ratio = ratio
+            self._input_scale = 2.0 ** (2.0 * math.tanh(math.log(ratio + 1e-30) * 3.0))
         self._global_step += 1
 
         all_params = [
@@ -723,7 +871,8 @@ class ConvMuon(Optimizer):
         # rms-by-wd toggle. Only `lr_scale` and `_base_*_wd` change between
         # steps, so all the param-shape-dependent work is already cached.
         wd_factors_list = [
-            self._wd_for(p) * self._rms_wd_scale(p) * lr_scale for p in params
+            self._wd_for(p) * self._rms_wd_scale(p) * self._wd_lr_scale(p, lr_scale)
+            for p in params
         ]
 
         torch._foreach_mul_(params, [1.0 - lr * wd for wd in wd_factors_list])
@@ -745,18 +894,23 @@ class ConvMuon(Optimizer):
         # group that gained new params — e.g. learnable RoPE θ spliced into an
         # existing checkpoint — initializes only the newcomers; they inherit the
         # group's shared step counter so bias correction stays consistent.
-        ms, vs = [], []
+        # Per-param step counter and bias correction (2026-11-30): a param that
+        # joins the group mid-run (fresh m=v=0) must not inherit the group's
+        # large step count, or its first ~1k updates are several times too big.
+        # Params that started together keep identical steps, so behavior for
+        # them is unchanged.
+        ms, vs, bcs = [], [], []
         for p in params:
             if "step" not in self.state[p]:
-                self.state[p]["step"] = self.state[params[0]].get("step", 0)
+                self.state[p]["step"] = 0
                 self.state[p]["m"] = torch.zeros_like(p)
                 self.state[p]["v"] = torch.zeros_like(p)
         for p in params:
             self.state[p]["step"] += 1
             ms.append(self.state[p]["m"])
             vs.append(self.state[p]["v"])
-        t = self.state[params[0]]["step"]
-        bias_corr = math.sqrt(1 - beta2**t) / (1 - beta1**t)
+            t = self.state[p]["step"]
+            bcs.append(math.sqrt(1 - beta2**t) / (1 - beta1**t))
 
         # m = m*β1 + g*(1-β1)
         torch._foreach_lerp_(ms, grads, 1 - beta1)
@@ -765,13 +919,24 @@ class ConvMuon(Optimizer):
         torch._foreach_lerp_(vs, grad_sq, 1 - beta2)
 
         # param *= (1 - lr * wd)  per-param scalar
-        wd_factors_list = [self._wd_for(p) * lr_scale for p in params]
+        wd_factors_list = [
+            self._wd_for(p) * self._wd_lr_scale(p, lr_scale) for p in params
+        ]
         torch._foreach_mul_(params, [1.0 - lr * wd for wd in wd_factors_list])
+        if self._center1_wd:
+            # p * (1 - x) + x == 1 + (p - 1) * (1 - x): decay toward 1.
+            c1 = [
+                (p, lr * wd)
+                for p, wd in zip(params, wd_factors_list)
+                if id(p) in self._center1_ids
+            ]
+            if c1:
+                torch._foreach_add_([p for p, _ in c1], [x for _, x in c1])
 
         # param += -lr * bias_corr * m / (sqrt(v) + eps)
         denom = torch._foreach_sqrt(vs)
         torch._foreach_add_(denom, eps)
-        torch._foreach_addcdiv_(params, ms, denom, value=-lr * bias_corr)
+        torch._foreach_addcdiv_(params, ms, denom, [-lr * bc for bc in bcs])
 
 
 # ---------------------------------------------------------------------------
@@ -858,7 +1023,17 @@ class TorchLossScaleOptimizer:
 # Optimizer factory
 # ---------------------------------------------------------------------------
 
-_MUON_EXCLUDE_LAYERS_TORCH = [r".*policy_head.*", r".*value_head.*"]
+_MUON_EXCLUDE_LAYERS_TORCH = [
+    r".*policy_head.*",
+    r".*value_head.*",
+    # 2026-11-30: the input layers (the "input" weight-decay group) train with AdamW.
+    r"(^|\.)init_board_conv\.",
+    r"(^|\.)init_game_layer\.",
+]
+# Layout before 2026-11-30 (heads only), for remapping optimizer state saved then.
+_LEGACY_MUON_EXCLUDE_LAYERS_TORCH = [r".*policy_head.*", r".*value_head.*"]
+# Unanchored on the left: a torch.compile'd model prefixes names with `_orig_mod.`.
+_INPUT_RE = re.compile(r"(^|\.)(init_board_conv|init_game_layer)\.weight$")
 _HEAD_RE = re.compile(r"(^|\.)(policy_head|value_head)\.")
 
 
@@ -899,10 +1074,93 @@ def _remap_resume_state_for_added_params(inner, saved_inner, model):
     return {"state": new_state, "param_groups": template["param_groups"]}
 
 
+_ATTN_PROJ_RE = re.compile(r"\.transformer_attn\.(Q|K|V|O)\.weight$")
+
+
+def wd_param_groups(model) -> Dict[str, list]:
+    """Partition params into the weight-decay groups (normal / input / output)
+    that need special handling (2026-11-30). Biases/betas/norm gains are handled by
+    `_WD_SCALE` (all 0) and are not returned here.
+      normal:       trunk (blocks.*) matrices except attention Q/K/V/O
+      attn:         trunk attention Q/K/V/O ("normal_attn")
+      input:        init_board_conv.weight, init_game_layer.weight ("input")
+      output:       head matrices ("output")
+      output_gamma: head norm gammas ("output", decayed toward 1 under center-1)
+    """
+    bn_ids = {
+        id(p)
+        for mod in model.modules()
+        if isinstance(mod, torch.nn.modules.batchnorm._BatchNorm)
+        for p in mod.parameters(recurse=False)
+    }
+    sets: Dict[str, list] = {
+        k: [] for k in ("normal", "attn", "input", "output", "output_gamma")
+    }
+    for name, p in model.named_parameters():
+        if not p.requires_grad:
+            continue
+        name = name.removeprefix("_orig_mod.")  # torch.compile wrapper
+        if name.startswith("blocks.") and p.ndim >= 2:
+            sets["attn" if _ATTN_PROJ_RE.search(name) else "normal"].append(p)
+        elif _INPUT_RE.search(name):
+            sets["input"].append(p)
+        elif _HEAD_RE.search(name):
+            if p.ndim >= 2:
+                sets["output"].append(p)
+            elif _wd_category(name, is_bn=id(p) in bn_ids) == "gamma":
+                sets["output_gamma"].append(p)
+    return sets
+
+
+def _remap_resume_state_by_layout(inner, saved_inner, model):
+    """Map saved positional optimizer state onto the current param layout.
+
+    Tries the param layouts this code has produced over time (current and
+    pre-2026-11-30 Muon exclude lists, with and without per-block `log_theta`)
+    and picks the one whose per-group sizes equal the saved ones. Saved per-param
+    state is matched by identity; a param whose update path changed (Muon <->
+    AdamW, e.g. the input layers moved to AdamW on 2026-11-30) gets fresh state
+    (AdamW state is per-param and bias-corrected from step 0). Returns an
+    inner-format state dict in the current optimizer's index space.
+    """
+    saved_sizes = [len(g["params"]) for g in saved_inner["param_groups"]]
+    named_all = list(model.named_parameters())
+    candidates = []
+    for excl in (_MUON_EXCLUDE_LAYERS_TORCH, _LEGACY_MUON_EXCLUDE_LAYERS_TORCH):
+        for drop_theta in (False, True):
+            named = [
+                (n, p)
+                for n, p in named_all
+                if not (drop_theta and n.endswith(".log_theta"))
+            ]
+            groups, _ = build_convmuon_param_groups(named, exclude_layers=excl)
+            if [len(g["params"]) for g in groups] == saved_sizes:
+                candidates.append(groups)
+    if not candidates:
+        raise ValueError(
+            f"optimizer resume: no known param layout matches saved group sizes "
+            f"{saved_sizes}; refusing to remap."
+        )
+    old_groups = candidates[0]
+    old_params = [p for g in old_groups for p in g["params"]]
+    old_kind = {id(p): g["group"] for g in old_groups for p in g["params"]}
+    new_kind = {id(p): g["group"] for g in inner.param_groups for p in g["params"]}
+    saved_state = saved_inner["state"]
+    by_id = {id(old_params[i]): saved_state[i] for i in saved_state}
+    new_params = [p for g in inner.param_groups for p in g["params"]]
+    new_state = {
+        j: by_id[id(p)]
+        for j, p in enumerate(new_params)
+        if id(p) in by_id and old_kind.get(id(p)) == new_kind[id(p)]
+    }
+    template = inner.state_dict()
+    return {"state": new_state, "param_groups": template["param_groups"]}
+
+
 def _maybe_remap_resume_state(inner, loaded_state, model):
-    """No-op unless the saved optimizer state predates the per-block `log_theta`
-    params; in that case remap it onto the current param set, preserving wrapper
-    (`{"inner","scaler"}`) format when present."""
+    """No-op when the saved optimizer state already has the current per-group
+    layout; otherwise remap it (see `_remap_resume_state_by_layout`), preserving
+    wrapper (`{"inner","scaler"}`) format when present."""
     wrapper = (
         isinstance(loaded_state, dict)
         and "inner" in loaded_state
@@ -912,18 +1170,11 @@ def _maybe_remap_resume_state(inner, loaded_state, model):
     if "param_groups" not in saved_inner:
         return loaded_state  # nothing we recognize to remap
 
-    new_total = sum(len(g["params"]) for g in inner.param_groups)
-    saved_total = sum(len(g["params"]) for g in saved_inner["param_groups"])
-    if saved_total == new_total:
+    cur_sizes = [len(g["params"]) for g in inner.param_groups]
+    saved_sizes = [len(g["params"]) for g in saved_inner["param_groups"]]
+    if saved_sizes == cur_sizes:
         return loaded_state  # already current-format
-
-    num_added = sum(1 for n, _ in model.named_parameters() if n.endswith(".log_theta"))
-    if saved_total != new_total - num_added:
-        raise ValueError(
-            f"optimizer resume: saved {saved_total} params vs current {new_total} "
-            f"(expected delta {num_added} log_theta) — refusing to remap."
-        )
-    remapped = _remap_resume_state_for_added_params(inner, saved_inner, model)
+    remapped = _remap_resume_state_by_layout(inner, saved_inner, model)
     if wrapper:
         return {"inner": remapped, "scaler": loaded_state["scaler"]}
     return remapped

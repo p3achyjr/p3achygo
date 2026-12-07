@@ -31,6 +31,7 @@ from backend_shim import (
 import rl_loop.model_utils as model_utils
 import rl_loop.train
 import rl_loop.config
+import rl_loop.norm_control as norm_control
 
 from absl import app, flags, logging
 from pathlib import Path
@@ -52,6 +53,21 @@ flags.DEFINE_string(
 RCLONE_REMOTE = "r2"
 R2_BUCKET = "p3achygo"
 POLL_INTERVAL_S = 60
+
+
+# Trunk-norm flags and norm control live in rl_loop.norm_control (shared with
+# train_one_gen and replay_train_loop).
+def _configure_norm_control(live_model, optimizer, config, model_gen, batch_num):
+    return norm_control.configure(
+        live_model,
+        optimizer,
+        config,
+        rl_loop.train.get_lr(config, model_gen),
+        True,
+        model_gen,
+        batch_num,
+        FLAGS.models_dir,
+    )
 
 
 def _get_starting_gen(models_dir: str, start_gen: int) -> tuple[str, int]:
@@ -98,7 +114,12 @@ def _fetch_chunk(chunk_dir: str, run_id: str, gen: int) -> tuple[str, bool]:
         )
         time.sleep(POLL_INTERVAL_S)
     logging.info(f"Fetching {remote_uri} -> {local_path}")
-    subprocess.run(["rclone", "copyto", remote_uri, str(local_path)], check=True)
+    # Download to a temp name and rename on success: rclone 1.60 preallocates the full-size file
+    # for multi-thread downloads, so a killed/in-flight fetch must never sit at `local_path`
+    # (a restart would see it "exists" and train on a half-written chunk).
+    tmp_path = local_path.with_name(local_path.name + ".partial")
+    subprocess.run(["rclone", "copyto", remote_uri, str(tmp_path)], check=True)
+    os.replace(tmp_path, local_path)
     return str(local_path), True
 
 
@@ -131,6 +152,7 @@ def _train_loop():
         live_model = model_utils.new_model(
             "p3achygo", config.model_config, config.optimizer
         )
+        norm_control.apply_at_creation(live_model)
         save_model(live_model, live_model_path)
 
     if not Path(swa_model_path).exists():
@@ -143,12 +165,18 @@ def _train_loop():
             "This should only happen for model_0000."
         )
     swa_model = load_model(swa_model_path)
+    norm_control.check_loaded(live_model)
+    norm_control.enable_brn(live_model, config.batch_size, batch_num)
 
     summary(live_model)
 
     # Apply backend-specific training-time transforms (fp16 + channels_last
     # + torch.compile reduce-overhead for torch; no-op for TF).
     live_model = compile_for_training(live_model)
+    if norm_control.enabled():
+        optimizer = _configure_norm_control(
+            live_model, optimizer, config, model_gen, batch_num
+        )
 
     max_gens = FLAGS.max_gens
     gens_trained = 0
@@ -173,6 +201,10 @@ def _train_loop():
                 _fetch_chunk, FLAGS.chunk_dir, source_run_id, next_gen + 1
             )
         logging.info(f"Training generation {next_gen} on {chunk_path}")
+        if FLAGS.batch_renorm:
+            from backend_torch.model_layers_common import set_brn_step
+
+            set_brn_step(live_model.blocks, batch_num)
 
         batch_num, live_model, swa_model, optimizer = rl_loop.train.train_one_gen(
             live_model,
@@ -184,7 +216,11 @@ def _train_loop():
             config=config,
             is_gpu=True,
             batch_num=batch_num,
+            drop_last=True,
         )
+
+        if norm_control.enabled():
+            norm_control.log_norms(live_model, optimizer, next_gen)
 
         if chunk_downloaded:
             logging.info(f"Deleting local chunk {chunk_path}")

@@ -295,7 +295,38 @@ def _model_from_config(config: Dict) -> P3achyGoModel:
         c["num_value_head_channels"] = c.get("c_val", 64)
     c.pop("name", None)  # P3achyGoModel doesn't take 'name' as kwarg
     c.pop("is_transformer", None)
-    return P3achyGoModel(**c)
+    trunk_bn_eps = c.pop("trunk_bn_eps", None)
+    trunk_bn_zclip = c.pop("trunk_bn_zclip", None)
+    trunk_bn_zclip_scope = c.pop("trunk_bn_zclip_scope", None) or "all"
+    # 2026-12-05/06 screen checkpoints: clip only BNs whose name contains this.
+    trunk_bn_zclip_match = c.pop("trunk_bn_zclip_match", None)
+    model = P3achyGoModel(**c)
+    if trunk_bn_zclip:
+        # Soft clip on trunk BN outputs (replay_train_loop --trunk_bn_zclip): part
+        # of the model's function, so every load applies it.
+        from backend_torch.model import zclip_bns
+        from backend_torch.model_layers_common import set_bn_zclip
+
+        if trunk_bn_zclip_match:
+            only = [
+                m
+                for name, m in model.blocks.named_modules()
+                if trunk_bn_zclip_match in name
+            ]
+            model._config["trunk_bn_zclip_match"] = trunk_bn_zclip_match
+        else:
+            only = zclip_bns(model, trunk_bn_zclip_scope)
+            model._config["trunk_bn_zclip_scope"] = trunk_bn_zclip_scope
+        set_bn_zclip(model.blocks, float(trunk_bn_zclip), only)
+        model._config["trunk_bn_zclip"] = float(trunk_bn_zclip)
+    if trunk_bn_eps is not None:
+        # Trunk BN eps saved by train_one_gen --trunk_bn_eps (gammas already
+        # rescaled in the checkpoint); round-trips through config_dict().
+        for m in model.blocks.modules():
+            if isinstance(m, torch.nn.BatchNorm2d):
+                m.eps = float(trunk_bn_eps)
+        model._config["trunk_bn_eps"] = float(trunk_bn_eps)
+    return model
 
 
 # Weight migration helpers (`migrate_from_keras` and friends) used to live

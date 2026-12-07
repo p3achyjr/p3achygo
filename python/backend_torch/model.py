@@ -267,6 +267,43 @@ class BroadcastResidualBlock(nn.Module):
         return h + residual
 
 
+ZCLIP_SCOPES = ("all", "post_transformer")
+
+
+def zclip_bns(model: "P3achyGoModel", scope: str) -> Optional[List[nn.Module]]:
+    """Trunk BNs that `--trunk_bn_zclip` clips. "all": every trunk BN (None = all
+    BNs under model.blocks). "post_transformer": each BN whose input is the
+    output of a transformer layer stack: conv_up.bn of transformer_btl blocks and
+    the first BN of res1 in nbt_attn blocks."""
+    from backend_torch.model_transformer import (
+        TransformerBottleneckBlock,
+        TransformerResidualBlock,
+    )
+
+    if scope == "all":
+        return None
+    if scope != "post_transformer":
+        raise ValueError(
+            f"Unknown zclip scope {scope!r}; expected one of {ZCLIP_SCOPES}"
+        )
+    bns = []
+    for b in model.blocks:
+        if isinstance(b, TransformerBottleneckBlock):
+            bns.append(b.conv_up.bn)
+        elif isinstance(b, NestedAttnBottleneckBlock):
+            bns.append(b.res1.layers[0].bn)
+        elif isinstance(b, TransformerResidualBlock):
+            # Its output feeds the next block (or the heads), not a BN of its own.
+            raise ValueError(
+                "post_transformer zclip scope: bare 'transformer' trunk blocks are not supported"
+            )
+    if not bns:
+        raise ValueError(
+            "post_transformer zclip scope: the trunk has no transformer layers"
+        )
+    return bns
+
+
 def _build_trunk_from_generic_arch(
     generic_arch: Dict,
     board_len: int,
