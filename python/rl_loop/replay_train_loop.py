@@ -1,15 +1,26 @@
 """
-Trainer for a sliding-window replay of an existing run's self-play data
-(a fixed number of training samples per new data row).
+Replay training: train a model on an existing run's self-play data, rebuilt as a
+sliding training window (a fixed number of training samples per new data row),
+without new self-play and without the run's own goldens.
 
-A separate builder (`replay_build_goldens.py`) writes temporary goldens
-`chunk_NNNN.tfrecord.zz` with a manifest `chunk_NNNN.json` into --golden_dir, in
-index order. This loop trains one epoch on each, in order, and differs from
-`train_loop.py` in three ways:
+  --role=all    (default) start the golden builder (`replay_build_goldens.py`) as a
+                subprocess (log: <work_dir>/builder.log) and train on its goldens.
+  --role=build  only build goldens, e.g. one builder for several trainers
+                (--num_consumers=N; each trainer --role=train with its own
+                --consumer_tag).
+  --role=train  only train, on goldens another process builds in --golden_dir
+                (default <work_dir>/goldens).
+  --plan_only   print the builder's step plan and total samples (the value for
+                --lr_wsd_total_samples), then exit.
+
+The builder writes goldens `chunk_NNNN.tfrecord.zz` with a manifest
+`chunk_NNNN.json`, in index order. The trainer trains one epoch on each, in
+order, and differs from `train_loop.py` in three ways:
 
   - LR follows a sample-keyed schedule (`lr_scale_auto2` step decay and
     the 2M-sample warmup), rescaled so the first
     stage is --base_lr; or, with --lr_wsd_total_samples, warmup-stable-decay.
+    The config's lr_schedule / lr_warmup are not used.
   - SWA is decoupled from golden boundaries: the live weights are folded into
     the SWA every --swa_period_batches batches with momentum SWA_MOMENTUM.
   - An SWA model (with recomputed BN statistics) and a live checkpoint are saved
@@ -21,6 +32,7 @@ from __future__ import annotations
 
 import json
 import multiprocessing
+import subprocess
 import sys
 import time
 
@@ -50,11 +62,17 @@ from pathlib import Path
 # train_loop defines --run_id/--models_dir/--val_ds_path; the trunk-norm and
 # norm-control flags come from rl_loop.norm_control.
 import rl_loop.norm_control as norm_control
+import rl_loop.replay_build_goldens as builder
 import rl_loop.train_loop as tl
 
 FLAGS = flags.FLAGS
 
-flags.DEFINE_string("golden_dir", "", "Directory the builder writes goldens to.")
+flags.DEFINE_enum(
+    "role", "all", ["all", "build", "train"], "Build goldens, train, or both."
+)
+flags.DEFINE_string(
+    "golden_dir", "", "--role=train: goldens directory (default <work_dir>/goldens)."
+)
 flags.DEFINE_string("state_path", "", "JSON file with trainer progress.")
 flags.DEFINE_string(
     "consumer_tag",
@@ -164,18 +182,22 @@ class _SampleKeyedLR:
         return f"sample-keyed auto2, base {self.base_lr}, now {self():.3g}"
 
 
-def _wait_for_golden(golden_dir: Path, idx: int):
+def _wait_for_golden(golden_dir: Path, idx: int, builder_proc=None):
     """Returns (chunk_path, manifest) or None when the builder is done."""
     chunk = golden_dir / f"chunk_{idx:04d}.tfrecord.zz"
     manifest = golden_dir / f"chunk_{idx:04d}.json"
     while not manifest.exists():
         if (golden_dir / "DONE").exists() and not manifest.exists():
             return None
+        if builder_proc is not None and builder_proc.poll() not in (None, 0):
+            raise RuntimeError(
+                f"golden builder exited {builder_proc.returncode} (see its log)"
+            )
         time.sleep(POLL_INTERVAL_S)
     return str(chunk), json.loads(manifest.read_text())
 
 
-def _train_loop():
+def _train_loop(golden_dir: Path, builder_proc=None):
     config = rl_loop.config.parse(FLAGS.run_id)
     logging.warning(
         f"Replay ignores the config's lr_schedule {config.lr_schedule} and lr_warmup; "
@@ -187,7 +209,7 @@ def _train_loop():
         )
         + "."
     )
-    models_dir, golden_dir = Path(FLAGS.models_dir), Path(FLAGS.golden_dir)
+    models_dir = Path(FLAGS.models_dir)
     models_dir.mkdir(parents=True, exist_ok=True)
     state_path = Path(FLAGS.state_path)
     state = (
@@ -229,7 +251,7 @@ def _train_loop():
     period = FLAGS.swa_period_batches
 
     while True:
-        got = _wait_for_golden(golden_dir, state["next_golden"])
+        got = _wait_for_golden(golden_dir, state["next_golden"], builder_proc)
         if got is None:
             logging.info("Builder is done and all goldens are trained.")
             return
@@ -318,12 +340,50 @@ def _train_loop():
 
 
 def main(_):
-    for name in ("run_id", "models_dir", "golden_dir", "val_ds_path", "state_path"):
+    if FLAGS.plan_only:
+        builder.plan(builder.list_chunks())
+        return
+    if FLAGS.role == "build":
+        builder.build_goldens()
+        return
+    for name in ("run_id", "models_dir", "val_ds_path", "state_path"):
         if not getattr(FLAGS, name):
             logging.error(f"No --{name} specified.")
             return
-    configure_gpu()
-    _train_loop()
+    if FLAGS.role == "train":
+        if not (FLAGS.golden_dir or FLAGS.work_dir):
+            logging.error("--role=train needs --golden_dir or --work_dir.")
+            return
+        golden_dir = Path(FLAGS.golden_dir or Path(FLAGS.work_dir, "goldens"))
+        configure_gpu()
+        _train_loop(golden_dir)
+        return
+    # --role=all: the builder runs as a subprocess with the same flags.
+    assert not FLAGS.golden_dir, "--role=all uses <work_dir>/goldens; drop --golden_dir"
+    assert FLAGS.num_consumers == 1, "--role=all has one trainer; --num_consumers=1"
+    work = Path(FLAGS.work_dir)
+    work.mkdir(parents=True, exist_ok=True)
+    with open(work / "builder.log", "a") as log:
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                "-m",
+                "rl_loop.replay_train_loop",
+                *sys.argv[1:],
+                "--role=build",
+            ],
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL,
+        )
+    logging.info(f"Golden builder pid {proc.pid}, log {work / 'builder.log'}")
+    try:
+        configure_gpu()
+        _train_loop(work / "goldens", proc)
+        proc.wait()
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
 
 
 if __name__ == "__main__":
