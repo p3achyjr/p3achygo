@@ -456,7 +456,6 @@ class ConvMuon(Optimizer):
         self._no_lr_scale_ids: set = set()
         self._center1_params: list = []
         self._center1_ids: set = set()
-        self._center1_rate = 0.0
         self._center1_wd = False
 
         # Default any unmapped param to ("muon", 1.0) so out-of-band uses
@@ -473,8 +472,6 @@ class ConvMuon(Optimizer):
     # ------------------------------------------------------------------ #
 
     def _wd_for(self, param: Tensor) -> float:
-        if id(param) in self._center1_ids and not self._center1_wd:
-            return 0.0  # replaced by the pull toward 1 in step()
         kind, factor = self._wd_factors[id(param)]
         base = self._base_muon_wd if kind == "muon" else self._base_adam_wd
         wd = base * factor
@@ -494,7 +491,6 @@ class ConvMuon(Optimizer):
         baseline_norm: Optional[float] = None,
         every: int = 50,
         center1_params=(),
-        center1_rate: float = 0.0,
         center1_wd_factor: float = 0.0,
         noreg_params=(),
         adaptive_measure_params=None,
@@ -511,11 +507,8 @@ class ConvMuon(Optimizer):
         and the decay of those params is multiplied by 2^(2 tanh(3 ln ratio))
         (adaptive weight decay), pulling the norm back to the baseline.
 
-        Center-1 pull: after each step, p -= center1_rate * (p - 1) for
-        `center1_params`, whose ordinary (toward-0) decay is turned off.
-
-        center1_wd_factor > 0 replaces the fixed pull with center-1 gamma
-        weight decay: `center1_params` (AdamW path only) get the
+        Center-1 gamma weight decay (center1_wd_factor > 0; `center1_params`
+        ignored otherwise): `center1_params` (AdamW path only) get the
         ordinary decoupled decay at `center1_wd_factor` x the muon base WD,
         with the same LR scaling and, when adaptive WD is on, the same adaptive
         multiplier, but decaying (p - 1) instead of p.
@@ -537,10 +530,9 @@ class ConvMuon(Optimizer):
         self._adaptive_baseline = baseline_norm
         self._adaptive_every = max(1, int(every))
         self._adaptive_scale = 1.0
-        self._center1_params = list(center1_params)
-        self._center1_ids = {id(p) for p in self._center1_params}
-        self._center1_rate = float(center1_rate)
         self._center1_wd = center1_wd_factor > 0
+        self._center1_params = list(center1_params) if self._center1_wd else []
+        self._center1_ids = {id(p) for p in self._center1_params}
         if self._center1_wd:
             muon_ids = {
                 id(p)
@@ -549,7 +541,6 @@ class ConvMuon(Optimizer):
                 for p in g["params"]
             }
             assert not (self._center1_ids & muon_ids), "center-1 WD is AdamW-path only"
-            self._center1_rate = 0.0
             for p in self._center1_params:
                 self._wd_factors[id(p)] = ("muon", float(center1_wd_factor))
             if baseline_norm:
@@ -780,11 +771,6 @@ class ConvMuon(Optimizer):
                 self._muon_step(group, group["lr"], lr_scale)
             else:
                 self._adamw_step(group, group["lr"], lr_scale)
-
-        if self._center1_params and self._center1_rate > 0:
-            with torch.no_grad():
-                torch._foreach_mul_(self._center1_params, 1.0 - self._center1_rate)
-                torch._foreach_add_(self._center1_params, self._center1_rate)
 
         return loss
 

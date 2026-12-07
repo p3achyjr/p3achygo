@@ -50,31 +50,13 @@ flags.DEFINE_integer("max_gens", 0, "Number of generations to train (0 = run for
 flags.DEFINE_string(
     "source_run_id", "", "Run ID to fetch golden chunks from (defaults to run_id)."
 )
-flags.DEFINE_boolean("batch_renorm", False, "Batch Renorm on the trunk BNs.")
-flags.DEFINE_float("brn_rmax", 3.0, "Batch Renorm r clip target.")
-flags.DEFINE_float("brn_dmax", 5.0, "Batch Renorm d clip target.")
-flags.DEFINE_float(
-    "brn_ramp_samples",
-    0.0,
-    "Ramp rmax/dmax from 1/0 toward their targets over this many training "
-    "samples, as 1 - exp(-samples / brn_ramp_samples). 0 = no ramp.",
-)
-flags.DEFINE_float(
-    "trunk_bn_eps", 0.0, "If > 0, trunk BN eps (function-preserving). 0 = keep."
-)
 RCLONE_REMOTE = "r2"
 R2_BUCKET = "p3achygo"
 POLL_INTERVAL_S = 60
 
 
-# Norm control lives in rl_loop.norm_control (shared with train_one_gen and
-# replay_train_loop, which uses these names).
-_trunk_roots = norm_control.trunk_roots
-_trunk_bns = norm_control.trunk_bns
-_norm_control_on = norm_control.enabled
-_log_norms = norm_control.log_norms
-
-
+# Trunk-norm flags and norm control live in rl_loop.norm_control (shared with
+# train_one_gen and replay_train_loop).
 def _configure_norm_control(live_model, optimizer, config, model_gen, batch_num):
     return norm_control.configure(
         live_model,
@@ -170,12 +152,7 @@ def _train_loop():
         live_model = model_utils.new_model(
             "p3achygo", config.model_config, config.optimizer
         )
-        if FLAGS.trunk_bn_eps > 0:
-            from backend_torch.model_layers_common import set_bn_eps
-
-            n = sum(set_bn_eps(r, FLAGS.trunk_bn_eps) for r in _trunk_roots(live_model))
-            live_model._config["trunk_bn_eps"] = FLAGS.trunk_bn_eps
-            logging.info(f"Trunk BN eps -> {FLAGS.trunk_bn_eps} on {n} BNs")
+        norm_control.apply_at_creation(live_model)
         save_model(live_model, live_model_path)
 
     if not Path(swa_model_path).exists():
@@ -188,35 +165,15 @@ def _train_loop():
             "This should only happen for model_0000."
         )
     swa_model = load_model(swa_model_path)
-    if FLAGS.trunk_bn_eps > 0:
-        bad = [m.eps for m in _trunk_bns(live_model) if m.eps != FLAGS.trunk_bn_eps]
-        assert not bad, f"live model trunk BN eps {set(bad)} != {FLAGS.trunk_bn_eps}"
-    brn_ramp_batches = 0
-    if FLAGS.batch_renorm:
-        from backend_torch.model_layers_common import enable_batch_renorm
-
-        brn_ramp_batches = int(round(FLAGS.brn_ramp_samples / config.batch_size))
-        n = sum(
-            enable_batch_renorm(
-                r,
-                FLAGS.brn_rmax,
-                FLAGS.brn_dmax,
-                brn_ramp_batches,
-                ramp_exp=True,
-            )
-            for r in _trunk_roots(live_model)
-        )
-        logging.info(
-            f"Batch Renorm on {n} trunk BNs: rmax {FLAGS.brn_rmax} dmax "
-            f"{FLAGS.brn_dmax}, exp ramp {brn_ramp_batches} batches"
-        )
+    norm_control.check_loaded(live_model)
+    norm_control.enable_brn(live_model, config.batch_size, batch_num)
 
     summary(live_model)
 
     # Apply backend-specific training-time transforms (fp16 + channels_last
     # + torch.compile reduce-overhead for torch; no-op for TF).
     live_model = compile_for_training(live_model)
-    if _norm_control_on():
+    if norm_control.enabled():
         optimizer = _configure_norm_control(
             live_model, optimizer, config, model_gen, batch_num
         )
@@ -247,8 +204,7 @@ def _train_loop():
         if FLAGS.batch_renorm:
             from backend_torch.model_layers_common import set_brn_step
 
-            for r in _trunk_roots(live_model):
-                set_brn_step(r, batch_num)
+            set_brn_step(live_model.blocks, batch_num)
 
         batch_num, live_model, swa_model, optimizer = rl_loop.train.train_one_gen(
             live_model,
@@ -263,8 +219,8 @@ def _train_loop():
             drop_last=True,
         )
 
-        if _norm_control_on():
-            _log_norms(live_model, optimizer, next_gen)
+        if norm_control.enabled():
+            norm_control.log_norms(live_model, optimizer, next_gen)
 
         if chunk_downloaded:
             logging.info(f"Deleting local chunk {chunk_path}")

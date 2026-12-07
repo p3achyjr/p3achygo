@@ -12,7 +12,6 @@ from backend_torch.model_layers_common import (  # noqa: E402
     enable_batch_renorm,
     fold_bn_zclip,
     set_bn_zclip,
-    set_bn_eps,
     set_brn_step,
 )
 
@@ -82,15 +81,6 @@ def test_brn_train_forward():
     assert not torch.allclose(m.running_mean, rm)
     y.sum().backward()
     assert m.weight.grad is not None and m.bias.grad is not None
-
-
-def test_set_bn_eps_keeps_eval_function():
-    m = _bn()
-    ref = _bn()
-    assert set_bn_eps(torch.nn.Sequential(m), 1e-4) == 1 and m.eps == 1e-4
-    m.eval(), ref.eval()
-    x = torch.randn(8, 3, 5, 5)
-    assert torch.allclose(m(x), ref(x), atol=1e-5)
 
 
 def test_zclip_eval_and_fold():
@@ -183,7 +173,6 @@ if __name__ == "__main__":
     test_exp_ramp_rmax()
     test_brn_swap_and_eval()
     test_brn_train_forward()
-    test_set_bn_eps_keeps_eval_function()
     test_zclip_eval_and_fold()
     test_zclip_only_subset()
     test_post_transformer_scope()

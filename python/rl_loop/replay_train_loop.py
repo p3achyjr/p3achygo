@@ -47,9 +47,9 @@ from weight_snapshot import WeightSnapshotManager
 from absl import app, flags, logging
 from pathlib import Path
 
-# train_loop defines --run_id/--models_dir/--val_ds_path and the trunk-norm flags
-# (--batch_renorm, --brn_*, --trunk_bn_eps, --adaptive_wd_baseline_path,
-# --gamma_center1_wd_factor, --trunk_beta_noreg); reuse them and their setup.
+# train_loop defines --run_id/--models_dir/--val_ds_path; the trunk-norm and
+# norm-control flags come from rl_loop.norm_control.
+import rl_loop.norm_control as norm_control
 import rl_loop.train_loop as tl
 
 FLAGS = flags.FLAGS
@@ -60,19 +60,6 @@ flags.DEFINE_string(
     "consumer_tag",
     "",
     "If set, mark consumed goldens chunk_N.trained.<tag> (shared builder).",
-)
-flags.DEFINE_float(
-    "trunk_bn_zclip",
-    0.0,
-    "If > 0: soft clip c*tanh(z/c) on trunk BNs' normalized value, in training "
-    "and inference (saved in the model config). Set at model creation.",
-)
-flags.DEFINE_enum(
-    "trunk_bn_zclip_scope",
-    "all",
-    ["all", "post_transformer"],
-    "Which trunk BNs --trunk_bn_zclip clips: all, or only each BN whose input is "
-    "a transformer layer stack's output (transformer_btl conv_up, nbt_attn res1).",
 )
 flags.DEFINE_float("base_lr", 1e-4, "LR of the first schedule stage.")
 flags.DEFINE_integer("swa_period_batches", 1000, "Batches between SWA updates.")
@@ -190,6 +177,16 @@ def _wait_for_golden(golden_dir: Path, idx: int):
 
 def _train_loop():
     config = rl_loop.config.parse(FLAGS.run_id)
+    logging.warning(
+        f"Replay ignores the config's lr_schedule {config.lr_schedule} and lr_warmup; "
+        f"LR is --base_lr {FLAGS.base_lr} with "
+        + (
+            f"WSD over {FLAGS.lr_wsd_total_samples:.4g} samples"
+            if FLAGS.lr_wsd_total_samples > 0
+            else "the sample-keyed auto2 schedule"
+        )
+        + "."
+    )
     models_dir, golden_dir = Path(FLAGS.models_dir), Path(FLAGS.golden_dir)
     models_dir.mkdir(parents=True, exist_ok=True)
     state_path = Path(FLAGS.state_path)
@@ -209,53 +206,11 @@ def _train_loop():
         live_model = model_utils.new_model(
             "p3achygo", config.model_config, config.optimizer
         )
-        if FLAGS.trunk_bn_eps > 0:
-            from backend_torch.model_layers_common import set_bn_eps
-
-            n = sum(
-                set_bn_eps(r, FLAGS.trunk_bn_eps) for r in tl._trunk_roots(live_model)
-            )
-            live_model._config["trunk_bn_eps"] = FLAGS.trunk_bn_eps
-            logging.info(f"Trunk BN eps -> {FLAGS.trunk_bn_eps} on {n} BNs")
-        if FLAGS.trunk_bn_zclip > 0:
-            from backend_torch.model import zclip_bns
-            from backend_torch.model_layers_common import set_bn_zclip
-
-            n = set_bn_zclip(
-                live_model.blocks,
-                FLAGS.trunk_bn_zclip,
-                zclip_bns(live_model, FLAGS.trunk_bn_zclip_scope),
-            )
-            live_model._config["trunk_bn_zclip"] = FLAGS.trunk_bn_zclip
-            live_model._config["trunk_bn_zclip_scope"] = FLAGS.trunk_bn_zclip_scope
-            logging.info(
-                f"Trunk BN soft clip c={FLAGS.trunk_bn_zclip} on {n} BNs "
-                f"(scope {FLAGS.trunk_bn_zclip_scope})"
-            )
+        norm_control.apply_at_creation(live_model)
         save_model(live_model, live_model_path)
     live_model, optimizer = load_with_optimizer(live_model_path)
-    zc = live_model._config.get("trunk_bn_zclip", 0.0) or 0.0
-    assert zc == FLAGS.trunk_bn_zclip, f"model zclip {zc} != --trunk_bn_zclip"
-    if zc > 0:
-        zs = live_model._config.get("trunk_bn_zclip_scope")
-        assert zs == FLAGS.trunk_bn_zclip_scope, f"model zclip scope {zs!r} != flag"
-    if FLAGS.trunk_bn_eps > 0:
-        bad = [m.eps for m in tl._trunk_bns(live_model) if m.eps != FLAGS.trunk_bn_eps]
-        assert not bad, f"live model trunk BN eps {set(bad)} != {FLAGS.trunk_bn_eps}"
-    if FLAGS.batch_renorm:
-        from backend_torch.model_layers_common import enable_batch_renorm
-
-        brn_ramp_batches = int(round(FLAGS.brn_ramp_samples / config.batch_size))
-        n = sum(
-            enable_batch_renorm(
-                r, FLAGS.brn_rmax, FLAGS.brn_dmax, brn_ramp_batches, ramp_exp=True
-            )
-            for r in tl._trunk_roots(live_model)
-        )
-        logging.info(
-            f"Batch Renorm on {n} trunk BNs: rmax {FLAGS.brn_rmax} dmax "
-            f"{FLAGS.brn_dmax}, exp ramp {brn_ramp_batches} batches"
-        )
+    norm_control.check_loaded(live_model)
+    norm_control.enable_brn(live_model, config.batch_size, state["batch_num"])
     swa_weights = (
         torch.load(swa_weights_path)
         if swa_weights_path.exists()
@@ -263,7 +218,7 @@ def _train_loop():
     )
     summary(live_model)
     live_model = compile_for_training(live_model)
-    if tl._norm_control_on():
+    if norm_control.enabled():
         optimizer = tl._configure_norm_control(
             live_model, optimizer, config, 0, state["batch_num"]
         )
@@ -308,8 +263,7 @@ def _train_loop():
         if FLAGS.batch_renorm:
             from backend_torch.model_layers_common import set_brn_step
 
-            for r in tl._trunk_roots(live_model):
-                set_brn_step(r, batch_num)
+            set_brn_step(live_model.blocks, batch_num)
         batch_num, optimizer = train.train(
             live_model,
             ds,
@@ -333,8 +287,8 @@ def _train_loop():
 
         if manifest.get("last_of_step"):
             end_gen = manifest["end_gen"]
-            if tl._norm_control_on():
-                tl._log_norms(live_model, optimizer, end_gen)
+            if norm_control.enabled():
+                norm_control.log_norms(live_model, optimizer, end_gen)
             swa_model = backend_shim.clone_model(live_model)
             backend_shim.set_weights(swa_model, swa_weights)
             backend_shim.recompute_bn_statistics(swa_model, ds)

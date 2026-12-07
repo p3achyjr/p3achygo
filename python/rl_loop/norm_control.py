@@ -1,8 +1,18 @@
 """
-Norm control for the torch trainers (train_loop.py,
-replay_train_loop.py, train_one_gen.py): adaptive weight decay on the trunk
-weight matrices, per-group weight decay (input / output / noreg groups), optional
-center-1 decay of trunk norm gammas, and no decay on trunk norm betas.
+Trunk normalization options and norm control for the torch trainers
+(train_loop.py, replay_train_loop.py, train_one_gen.py); every flag here is
+defined once and means the same thing in each trainer.
+
+Trunk BN options:
+  --batch_renorm / --brn_rmax / --brn_dmax / --brn_ramp_samples: Batch Renorm on
+    the trunk BNs (`enable_brn`, every run).
+  --trunk_bn_eps, --trunk_bn_zclip / --trunk_bn_zclip_scope: part of the model's
+    function, set when a trainer creates a new model (`apply_at_creation`) and
+    saved in its config; a loaded model must match (`check_loaded`).
+
+Norm control: adaptive weight decay on the trunk weight matrices, per-group
+weight decay (input / output / noreg groups), optional center-1 decay of trunk
+norm gammas, and no decay on trunk norm betas.
 
 Everything here is off by default (opt in with --adaptive_wd, --trunk_beta_noreg,
 --gamma_center1_wd_factor). Adaptive WD needs a baseline norm
@@ -22,6 +32,34 @@ from absl import flags, logging
 from pathlib import Path
 
 FLAGS = flags.FLAGS
+
+flags.DEFINE_boolean("batch_renorm", False, "Batch Renorm on the trunk BNs.")
+flags.DEFINE_float("brn_rmax", 3.0, "Batch Renorm r clip target.")
+flags.DEFINE_float("brn_dmax", 5.0, "Batch Renorm d clip target.")
+flags.DEFINE_float(
+    "brn_ramp_samples",
+    0.0,
+    "Ramp rmax/dmax from 1/0 toward their targets over this many training "
+    "samples, as 1 - exp(-samples / brn_ramp_samples). 0 = no ramp.",
+)
+flags.DEFINE_float(
+    "trunk_bn_eps",
+    0.0,
+    "If > 0: trunk BN eps of a newly created model (saved in its config). 0 = default.",
+)
+flags.DEFINE_float(
+    "trunk_bn_zclip",
+    0.0,
+    "If > 0: soft clip c*tanh(z/c) on trunk BNs' normalized value, in training "
+    "and inference, for a newly created model (saved in its config).",
+)
+flags.DEFINE_enum(
+    "trunk_bn_zclip_scope",
+    "all",
+    ["all", "post_transformer"],
+    "Which trunk BNs --trunk_bn_zclip clips: all, or only each BN whose input is "
+    "a transformer layer stack's output (transformer_btl conv_up, nbt_attn res1).",
+)
 
 flags.DEFINE_boolean(
     "adaptive_wd",
@@ -52,20 +90,71 @@ flags.DEFINE_boolean(
 )
 
 
-def trunk_roots(model) -> list:
-    """Trunk modules (the blocks)."""
-    return [model.blocks]
-
-
 def trunk_bns(model) -> list:
     import torch
 
-    return [
-        m
-        for r in trunk_roots(model)
-        for m in r.modules()
-        if isinstance(m, torch.nn.BatchNorm2d)
-    ]
+    return [m for m in model.blocks.modules() if isinstance(m, torch.nn.BatchNorm2d)]
+
+
+def apply_at_creation(model) -> None:
+    """Apply --trunk_bn_eps / --trunk_bn_zclip to a newly created model and record
+    them in its config (every later load re-applies them)."""
+    if FLAGS.trunk_bn_eps > 0:
+        bns = trunk_bns(model)
+        for m in bns:
+            m.eps = FLAGS.trunk_bn_eps
+        model._config["trunk_bn_eps"] = FLAGS.trunk_bn_eps
+        logging.info(f"Trunk BN eps {FLAGS.trunk_bn_eps} on {len(bns)} BNs")
+    if FLAGS.trunk_bn_zclip > 0:
+        from backend_torch.model import zclip_bns
+        from backend_torch.model_layers_common import set_bn_zclip
+
+        n = set_bn_zclip(
+            model.blocks,
+            FLAGS.trunk_bn_zclip,
+            zclip_bns(model, FLAGS.trunk_bn_zclip_scope),
+        )
+        model._config["trunk_bn_zclip"] = FLAGS.trunk_bn_zclip
+        model._config["trunk_bn_zclip_scope"] = FLAGS.trunk_bn_zclip_scope
+        logging.info(
+            f"Trunk BN soft clip c={FLAGS.trunk_bn_zclip} on {n} BNs "
+            f"(scope {FLAGS.trunk_bn_zclip_scope})"
+        )
+
+
+def check_loaded(model) -> None:
+    """If --trunk_bn_eps / --trunk_bn_zclip are given, a loaded model must match
+    them (they are fixed at creation; the model config re-applies them on every
+    load, so omitting the flags when resuming is fine)."""
+    if FLAGS.trunk_bn_eps > 0:
+        bad = {m.eps for m in trunk_bns(model) if m.eps != FLAGS.trunk_bn_eps}
+        assert (
+            not bad
+        ), f"model trunk BN eps {bad} != --trunk_bn_eps {FLAGS.trunk_bn_eps}"
+    if FLAGS.trunk_bn_zclip > 0:
+        zc = model._config.get("trunk_bn_zclip", 0.0) or 0.0
+        assert zc == FLAGS.trunk_bn_zclip, f"model zclip {zc} != --trunk_bn_zclip"
+        zs = model._config.get("trunk_bn_zclip_scope")
+        if zs is not None:  # None: a 2026-12-05/06 screen checkpoint (name match)
+            assert zs == FLAGS.trunk_bn_zclip_scope, f"model zclip scope {zs!r} != flag"
+
+
+def enable_brn(model, batch_size: int, batch_num: int) -> None:
+    """--batch_renorm: switch the trunk BNs to Batch Renorm, ramp counter at the
+    current global batch."""
+    if not FLAGS.batch_renorm:
+        return
+    from backend_torch.model_layers_common import enable_batch_renorm, set_brn_step
+
+    ramp_batches = int(round(FLAGS.brn_ramp_samples / batch_size))
+    n = enable_batch_renorm(
+        model.blocks, FLAGS.brn_rmax, FLAGS.brn_dmax, ramp_batches, ramp_exp=True
+    )
+    set_brn_step(model.blocks, batch_num)
+    logging.info(
+        f"Batch Renorm on {n} trunk BNs: rmax {FLAGS.brn_rmax} dmax {FLAGS.brn_dmax}, "
+        f"exp ramp {ramp_batches} batches, at batch {batch_num}"
+    )
 
 
 def trunk_gammas_betas(model) -> tuple:
@@ -79,12 +168,9 @@ def trunk_weight_params(model) -> list:
     return [p for p in model.blocks.parameters() if p.requires_grad and p.ndim >= 2]
 
 
-def enabled(center1_rate: float = 0.0) -> bool:
+def enabled() -> bool:
     return bool(
-        FLAGS.adaptive_wd
-        or FLAGS.gamma_center1_wd_factor > 0
-        or FLAGS.trunk_beta_noreg
-        or center1_rate > 0
+        FLAGS.adaptive_wd or FLAGS.gamma_center1_wd_factor > 0 or FLAGS.trunk_beta_noreg
     )
 
 
@@ -103,12 +189,10 @@ def configure(
     model_gen,
     batch_num,
     models_dir,
-    center1_rate: float = 0.0,
 ):
     """Build the optimizer if needed (so norm control is set before the first
     step) and configure adaptive WD, per-group WD, center-1 gamma WD and
-    beta noreg. `optimizer` may be None, a state dict, or an optimizer object;
-    `center1_rate` > 0 is train_one_gen's per-step gamma pull toward 1."""
+    beta noreg. `optimizer` may be None, a state dict, or an optimizer object."""
     from backend_shim import make_optimizer
     from backend_torch.optimizer import wd_param_groups
 
@@ -157,8 +241,7 @@ def configure(
                 "them from the run's initial model"
             )
     all_gammas, all_betas = trunk_gammas_betas(live_model)
-    use_center1 = FLAGS.gamma_center1_wd_factor > 0 or center1_rate > 0
-    gammas = all_gammas if use_center1 else []
+    gammas = all_gammas if FLAGS.gamma_center1_wd_factor > 0 else []
     betas = all_betas if FLAGS.trunk_beta_noreg else []
     inner.configure_norm_control(
         adaptive_params=weights if normal_baseline else (),
@@ -169,7 +252,6 @@ def configure(
         output_params=wd_groups["output"],
         output_center1_params=wd_groups["output_gamma"],
         center1_params=gammas,
-        center1_rate=center1_rate,
         center1_wd_factor=FLAGS.gamma_center1_wd_factor,
         noreg_params=betas,
     )
@@ -180,7 +262,7 @@ def configure(
         f"{len(wd_groups['input'])} (baseline {input_baseline}, now "
         f"{inner.params_norm(wd_groups['input']):.4f}); output {len(wd_groups['output'])} + "
         f"{len(wd_groups['output_gamma'])} gammas (fixed WD); "
-        f"center-1 WD x{FLAGS.gamma_center1_wd_factor} (rate {center1_rate}) on "
+        f"center-1 WD x{FLAGS.gamma_center1_wd_factor} on "
         f"{len(gammas)} trunk gammas; noreg on {len(betas)} trunk betas"
     )
     return optimizer
