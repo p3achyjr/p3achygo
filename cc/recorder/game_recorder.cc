@@ -22,7 +22,8 @@ static constexpr char kP3achyGoName[] = "p3achygo";
 class GameRecorderImpl final : public GameRecorder {
  public:
   GameRecorderImpl(std::string path, int num_threads, int flush_interval,
-                   int gen, std::string worker_id);
+                   int gen, std::string worker_id,
+                   SurpriseWeighting surprise_weighting);
   ~GameRecorderImpl();
 
   // Disable Copy and Move.
@@ -68,11 +69,13 @@ class GameRecorderImpl final : public GameRecorder {
 
 GameRecorderImpl::GameRecorderImpl(std::string path, int num_threads,
                                    int flush_interval, int gen,
-                                   std::string worker_id)
+                                   std::string worker_id,
+                                   SurpriseWeighting surprise_weighting)
     : sgf_recorder_(SgfRecorder::Create(FilePath(path) / recorder::kSgfDir,
                                         num_threads, gen, worker_id)),
       tf_recorder_(TfRecorder::Create(FilePath(path) / recorder::kChunkDir,
-                                      num_threads, gen, worker_id)),
+                                      num_threads, gen, worker_id,
+                                      surprise_weighting)),
       running_(true),
       games_buffered_(0),
       games_written_(0),
@@ -184,8 +187,8 @@ bool GameRecorderImpl::ShouldFlush() {
 
 /* static */ std::unique_ptr<GameRecorder> GameRecorder::Create(
     std::string path, int num_threads, int flush_interval, int gen,
-    std::string worker_id) {
+    std::string worker_id, SurpriseWeighting surprise_weighting) {
   return std::make_unique<GameRecorderImpl>(path, num_threads, flush_interval,
-                                            gen, worker_id);
+                                            gen, worker_id, surprise_weighting);
 }
 }  // namespace recorder

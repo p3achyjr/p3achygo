@@ -69,6 +69,8 @@ class RunConfig(object):
     # Sample-based LR warmup: LR x 1/20 .. 1/1.4 over the first 2M
     # training samples, stepped per 250k. Replaces the per-gen growth window.
     lr_warmup: bool = False
+    # Policy-surprise frequency weighting in the recorder: "legacy" | "banded".
+    surprise_weighting: str = "legacy"
 
 
 def parse(run_id: str) -> RunConfig:
@@ -134,6 +136,7 @@ def parse(run_id: str) -> RunConfig:
         muon_aurora = obj.get("muon_aurora", False)
         sgfpos_path = obj.get("sgfpos_path", "")
         lr_warmup = obj.get("lr_warmup", False)
+        surprise_weighting = obj.get("surprise_weighting", "legacy")
 
         return RunConfig(
             from_existing_run,
@@ -184,4 +187,5 @@ def parse(run_id: str) -> RunConfig:
             head_lr_factor=head_lr_factor,
             sgfpos_path=sgfpos_path,
             lr_warmup=lr_warmup,
+            surprise_weighting=surprise_weighting,
         )
