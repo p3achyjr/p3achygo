@@ -117,6 +117,11 @@ def main(_):
 
     logging.info(f"Loading torch model from {model_path}")
     model = load_model(str(model_path)).eval()
+    from backend_torch.model_layers_common import fold_bn_zclip
+
+    n_fold = fold_bn_zclip(model)  # before .half(), so the folded buffers become fp16
+    if n_fold:
+        print(f"Folded {n_fold} soft-clipped BNs for export")
     if FLAGS.fp16:
         logging.info("Converting model weights to fp16 …")
         model = model.half()

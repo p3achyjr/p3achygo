@@ -260,6 +260,7 @@ def _train_loop():
             config=config,
             is_gpu=True,
             batch_num=batch_num,
+            drop_last=True,
         )
 
         if _norm_control_on():

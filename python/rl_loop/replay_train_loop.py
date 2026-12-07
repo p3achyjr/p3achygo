@@ -64,8 +64,15 @@ flags.DEFINE_string(
 flags.DEFINE_float(
     "trunk_bn_zclip",
     0.0,
-    "If > 0: soft clip c*tanh(z/c) on every trunk BN's normalized value, in "
-    "training and inference (saved in the model config). Set at model creation.",
+    "If > 0: soft clip c*tanh(z/c) on trunk BNs' normalized value, in training "
+    "and inference (saved in the model config). Set at model creation.",
+)
+flags.DEFINE_enum(
+    "trunk_bn_zclip_scope",
+    "all",
+    ["all", "post_transformer"],
+    "Which trunk BNs --trunk_bn_zclip clips: all, or only each BN whose input is "
+    "a transformer layer stack's output (transformer_btl conv_up, nbt_attn res1).",
 )
 flags.DEFINE_float("base_lr", 1e-4, "LR of the first schedule stage.")
 flags.DEFINE_integer("swa_period_batches", 1000, "Batches between SWA updates.")
@@ -211,15 +218,27 @@ def _train_loop():
             live_model._config["trunk_bn_eps"] = FLAGS.trunk_bn_eps
             logging.info(f"Trunk BN eps -> {FLAGS.trunk_bn_eps} on {n} BNs")
         if FLAGS.trunk_bn_zclip > 0:
+            from backend_torch.model import zclip_bns
             from backend_torch.model_layers_common import set_bn_zclip
 
-            n = set_bn_zclip(live_model.blocks, FLAGS.trunk_bn_zclip)
+            n = set_bn_zclip(
+                live_model.blocks,
+                FLAGS.trunk_bn_zclip,
+                zclip_bns(live_model, FLAGS.trunk_bn_zclip_scope),
+            )
             live_model._config["trunk_bn_zclip"] = FLAGS.trunk_bn_zclip
-            logging.info(f"Trunk BN soft clip c={FLAGS.trunk_bn_zclip} on {n} BNs")
+            live_model._config["trunk_bn_zclip_scope"] = FLAGS.trunk_bn_zclip_scope
+            logging.info(
+                f"Trunk BN soft clip c={FLAGS.trunk_bn_zclip} on {n} BNs "
+                f"(scope {FLAGS.trunk_bn_zclip_scope})"
+            )
         save_model(live_model, live_model_path)
     live_model, optimizer = load_with_optimizer(live_model_path)
     zc = live_model._config.get("trunk_bn_zclip", 0.0) or 0.0
     assert zc == FLAGS.trunk_bn_zclip, f"model zclip {zc} != --trunk_bn_zclip"
+    if zc > 0:
+        zs = live_model._config.get("trunk_bn_zclip_scope")
+        assert zs == FLAGS.trunk_bn_zclip_scope, f"model zclip scope {zs!r} != flag"
     if FLAGS.trunk_bn_eps > 0:
         bad = [m.eps for m in tl._trunk_bns(live_model) if m.eps != FLAGS.trunk_bn_eps]
         assert not bad, f"live model trunk BN eps {set(bad)} != {FLAGS.trunk_bn_eps}"
@@ -261,7 +280,10 @@ def _train_loop():
             return
         chunk_path, manifest = got
         batch_num = state["batch_num"]
-        ds = ChunkDataset(chunk_path, config.batch_size, num_workers=num_workers)
+        # drop_last: fixed batch shape, so cudagraph trees don't record a new graph per golden.
+        ds = ChunkDataset(
+            chunk_path, config.batch_size, num_workers=num_workers, drop_last=True
+        )
         num_batches = len(ds)
 
         inner = getattr(optimizer, "inner_optimizer", optimizer)

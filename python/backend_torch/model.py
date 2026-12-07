@@ -18,19 +18,11 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from backend_torch.model_layers_common import (
-    MISH_GAIN,
-    NORM_BN,
-    FixScaleBatchNorm,
-    NORM_FIXSCALEONENORM,
-    NORM_FIXSCALE_FOLDED,
-    NORM_KINDS,
     ConvPreActivation,
-    init_weights_scaled,
     make_bn,
     make_conv,
     make_conv_block,
     make_dense,
-    make_norm,
     mish,
 )
 from backend_torch.model_transformer import TransformerResidualBlock
@@ -58,9 +50,9 @@ class GlobalPoolBias(nn.Module):
     Returns (x_biased, g_pooled) where g_pooled is shape (N, 2C).
     """
 
-    def __init__(self, channels: int, norm_kind: str = NORM_BN):
+    def __init__(self, channels: int):
         super().__init__()
-        self.bn = make_norm(channels, norm_kind)  # applied to g before pooling
+        self.bn = make_bn(channels)  # applied to g before pooling
         self.pool = GlobalPool()
         self.dense = make_dense(2 * channels, channels)
 
@@ -120,22 +112,12 @@ class ClassicResidualBlock(nn.Module):
         conv_size: int,
         use_se: bool = False,
         use_spatial_attn: bool = False,
-        norm_kind: str = NORM_BN,
     ):
         super().__init__()
         layers = []
         for i in range(num_layers):
             ch_in = in_channels if i == 0 else out_channels
-            # Fixed-scale ResBlock: only the last norm of a residual branch has gamma.
-            layers.append(
-                ConvPreActivation(
-                    ch_in,
-                    out_channels,
-                    conv_size,
-                    norm_kind=norm_kind,
-                    use_gamma=(i == num_layers - 1),
-                )
-            )
+            layers.append(ConvPreActivation(ch_in, out_channels, conv_size))
         self.layers = nn.ModuleList(layers)
         self.se = SqueezeExcitation(out_channels) if use_se else None
         self.spatial_attn = SpatialAttention() if use_spatial_attn else None
@@ -145,12 +127,6 @@ class ClassicResidualBlock(nn.Module):
             if in_channels != out_channels
             else None
         )
-
-    def init_fixscale(self, fixup_scale: float) -> None:
-        """Fixed-scale init: first norm takes the
-        scale, later norms stay at 1."""
-        for i, layer in enumerate(self.layers):
-            layer.init_fixscale(fixup_scale if i == 0 else 1.0)
 
     def forward(self, x: torch.Tensor, training: bool = False) -> torch.Tensor:
         residual = x if self.proj is None else self.proj(x)
@@ -224,13 +200,12 @@ class NestedAttnBottleneckBlock(nn.Module):
         num_heads: int,
         pos_len: int,
         rope_learnable: bool = True,
-        norm_kind: str = NORM_BN,
     ):
         super().__init__()
-        self.reduce_bn = make_norm(channels, norm_kind)
+        self.reduce_bn = make_bn(channels)
         self.reduce_conv = make_conv(channels, bottleneck_channels, 1, use_bias=False)
         self.res0 = ClassicResidualBlock(
-            bottleneck_channels, bottleneck_channels, 2, conv_size, norm_kind=norm_kind
+            bottleneck_channels, bottleneck_channels, 2, conv_size
         )
         self.tfmr0 = TransformerResidualBlock(
             bottleneck_channels, num_heads, pos_len, rope_learnable=rope_learnable
@@ -239,23 +214,10 @@ class NestedAttnBottleneckBlock(nn.Module):
             bottleneck_channels, num_heads, pos_len, rope_learnable=rope_learnable
         )
         self.res1 = ClassicResidualBlock(
-            bottleneck_channels, bottleneck_channels, 2, conv_size, norm_kind=norm_kind
+            bottleneck_channels, bottleneck_channels, 2, conv_size
         )
-        self.expand_bn = make_norm(bottleneck_channels, norm_kind, use_gamma=True)
+        self.expand_bn = make_bn(bottleneck_channels)
         self.expand_conv = make_conv(bottleneck_channels, channels, 1, use_bias=False)
-
-    def init_fixscale(self, fixup_scale: float) -> None:
-        """Fixed-scale init. The inner
-        stream has four residual units (res0, tfmr0, tfmr1, res1); unit j's
-        first norm is scaled by 1/sqrt(j+1) and the expand norm by
-        1/sqrt(4+1). The transformer layers normalize their own input
-        (RMSNorm), so they take no scale."""
-        self.reduce_bn.set_scale(fixup_scale)
-        init_weights_scaled(self.reduce_conv.weight, MISH_GAIN, 1.0)
-        self.res0.init_fixscale(1.0)
-        self.res1.init_fixscale(1.0 / math.sqrt(4.0))
-        self.expand_bn.set_scale(1.0 / math.sqrt(5.0))
-        init_weights_scaled(self.expand_conv.weight, MISH_GAIN, 1.0)
 
     def forward(self, x: torch.Tensor, training: bool = False) -> torch.Tensor:
         residual = x
@@ -305,6 +267,43 @@ class BroadcastResidualBlock(nn.Module):
         return h + residual
 
 
+ZCLIP_SCOPES = ("all", "post_transformer")
+
+
+def zclip_bns(model: "P3achyGoModel", scope: str) -> Optional[List[nn.Module]]:
+    """Trunk BNs that `--trunk_bn_zclip` clips. "all": every trunk BN (None = all
+    BNs under model.blocks). "post_transformer": each BN whose input is the
+    output of a transformer layer stack: conv_up.bn of transformer_btl blocks and
+    the first BN of res1 in nbt_attn blocks."""
+    from backend_torch.model_transformer import (
+        TransformerBottleneckBlock,
+        TransformerResidualBlock,
+    )
+
+    if scope == "all":
+        return None
+    if scope != "post_transformer":
+        raise ValueError(
+            f"Unknown zclip scope {scope!r}; expected one of {ZCLIP_SCOPES}"
+        )
+    bns = []
+    for b in model.blocks:
+        if isinstance(b, TransformerBottleneckBlock):
+            bns.append(b.conv_up.bn)
+        elif isinstance(b, NestedAttnBottleneckBlock):
+            bns.append(b.res1.layers[0].bn)
+        elif isinstance(b, TransformerResidualBlock):
+            # Its output feeds the next block (or the heads), not a BN of its own.
+            raise ValueError(
+                "post_transformer zclip scope: bare 'transformer' trunk blocks are not supported"
+            )
+    if not bns:
+        raise ValueError(
+            "post_transformer zclip scope: the trunk has no transformer layers"
+        )
+    return bns
+
+
 def _build_trunk_from_generic_arch(
     generic_arch: Dict,
     board_len: int,
@@ -316,14 +315,9 @@ def _build_trunk_from_generic_arch(
     )
 
     blocks = []
-    norm_kind = generic_arch.get("norm_kind", NORM_BN)
     # Track running trunk channel count so transformer_btl knows its input.
     trunk_ch = None
     for block_type, cfg in generic_arch["trunk"]:
-        if norm_kind != NORM_BN and block_type != "nbt_attn":
-            raise ValueError(
-                f"norm_kind {norm_kind!r} is only implemented for nbt_attn blocks"
-            )
         if block_type == "transformer":
             ed = cfg["embed_dim"]
             nh = cfg["num_heads"]
@@ -371,7 +365,6 @@ def _build_trunk_from_generic_arch(
                     cfg["num_heads"],
                     board_len,
                     rope_learnable=cfg.get("rope_learnable", True),
-                    norm_kind=norm_kind,
                 )
             )
         elif block_type == "broadcast":
@@ -402,18 +395,12 @@ class PolicyHead(nn.Module):
       opt   = conv(48→1)(p) ++ dense(96→1)(g_pooled) - 3
     """
 
-    def __init__(
-        self,
-        in_channels: int,
-        head_channels: int,
-        board_len: int = 19,
-        norm_kind: str = NORM_BN,
-    ):
+    def __init__(self, in_channels: int, head_channels: int, board_len: int = 19):
         super().__init__()
         self.board_len = board_len
         self.conv_p = make_conv(in_channels, head_channels, 1, use_bias=False)
         self.conv_g = make_conv(in_channels, head_channels, 1, use_bias=False)
-        self.gpool = GlobalPoolBias(head_channels, norm_kind)
+        self.gpool = GlobalPoolBias(head_channels)
         # main policy output (conv has no bias; pass dense has bias — matches keras)
         self.output_moves = make_conv(head_channels, 2, 1, use_bias=False)
         self.output_pass = make_dense(2 * head_channels, 2)
@@ -688,31 +675,8 @@ class P3achyGoModel(nn.Module):
                 )
             )
 
-        # Norm kind lives in generic_arch (absent = BatchNorm everywhere, which
-        # is every checkpoint saved before fixscaleonenorm existed).
-        norm_kind = (generic_arch or {}).get("norm_kind", NORM_BN)
-        if norm_kind not in NORM_KINDS:
-            raise ValueError(f"Unknown norm_kind: {norm_kind!r}")
-        # fixscaleonenorm: the net's single BatchNorm, at the end of the trunk
-        # (fixed-scale norms + one trunk-final BN), followed by mish.
-        self.trunk_final_bn = None
-        if norm_kind == NORM_FIXSCALEONENORM:
-            self.trunk_final_bn = FixScaleBatchNorm(num_channels)
-            with torch.no_grad():
-                # Input layers: conv_spatial scale 0.8, linear_global scale 0.6, identity gain.
-                init_weights_scaled(self.init_board_conv.weight, 1.0, 0.8)
-                init_weights_scaled(self.init_game_layer.weight, 1.0, 0.6)
-                for i, block in enumerate(self.blocks):
-                    block.init_fixscale(1.0 / math.sqrt(i + 1.0))
-                # Trunk-final BN scale 1/sqrt(num_blocks+1); fixed, no gamma.
-                self.trunk_final_bn.set_scale(1.0 / math.sqrt(len(self.blocks) + 1.0))
-
         # Heads
-        # fixscalefolded converts the trunk only; the heads keep BatchNorm.
-        head_norm_kind = NORM_BN if norm_kind == NORM_FIXSCALE_FOLDED else norm_kind
-        self.policy_head = PolicyHead(
-            num_channels, num_policy_head_channels, board_len, norm_kind=head_norm_kind
-        )
+        self.policy_head = PolicyHead(num_channels, num_policy_head_channels, board_len)
         self.value_head = ValueHead(
             num_channels, num_value_head_channels, c_val, board_len
         )
@@ -756,8 +720,6 @@ class P3achyGoModel(nn.Module):
         # Trunk
         for block in self.blocks:
             x = block(x, training)
-        if self.trunk_final_bn is not None:
-            x = mish(self.trunk_final_bn(x))
 
         # Heads (policy head pools internally; value head uses the same game state)
         ph = self.policy_head(x)

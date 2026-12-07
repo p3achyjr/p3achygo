@@ -4,7 +4,8 @@ replay_train_loop.py, train_one_gen.py): adaptive weight decay on the trunk
 weight matrices, per-group weight decay (input / output / noreg groups), optional
 center-1 decay of trunk norm gammas, and no decay on trunk norm betas.
 
-Adaptive WD and beta noreg are on by default. Adaptive WD needs a baseline norm
+Everything here is off by default (opt in with --adaptive_wd, --trunk_beta_noreg,
+--gamma_center1_wd_factor). Adaptive WD needs a baseline norm
 (the net's norm at initialization), read from --adaptive_wd_baseline_path
 or <models_dir>/adaptive_baseline.json. The baseline is written automatically
 only when training starts from the initial net (gen 0, batch 0); for a run
@@ -24,7 +25,7 @@ FLAGS = flags.FLAGS
 
 flags.DEFINE_boolean(
     "adaptive_wd",
-    True,
+    False,
     "Adaptive WD on the trunk weight matrices: decay x "
     "2^(2 tanh(3 ln(norm / baseline))).",
 )
@@ -47,14 +48,13 @@ flags.DEFINE_float(
     "(center-1 gamma weight decay; 0.25 is a typical value with Muon).",
 )
 flags.DEFINE_boolean(
-    "trunk_beta_noreg", True, "No weight decay on trunk BN betas (noreg group)."
+    "trunk_beta_noreg", False, "No weight decay on trunk BN betas (noreg group)."
 )
 
 
 def trunk_roots(model) -> list:
-    """Trunk modules: the blocks, plus fixscaleonenorm's trunk-final BN."""
-    tfb = getattr(model, "trunk_final_bn", None)
-    return [model.blocks] + ([tfb] if tfb is not None else [])
+    """Trunk modules (the blocks)."""
+    return [model.blocks]
 
 
 def trunk_bns(model) -> list:
@@ -69,23 +69,9 @@ def trunk_bns(model) -> list:
 
 
 def trunk_gammas_betas(model) -> tuple:
-    """Trunk norm gammas and betas: BatchNorm weight/bias, FixScaleNorm
-    gamma/beta, FixScaleBatchNorm beta (it has no gamma)."""
-    import torch
-    from backend_torch.model_layers_common import FixScaleBatchNorm, FixScaleNorm
-
-    gammas, betas = [], []
-    for r in trunk_roots(model):
-        for m in r.modules():
-            if isinstance(m, FixScaleNorm):
-                gammas += [m.gamma] if m.gamma is not None else []
-                betas.append(m.beta)
-            elif isinstance(m, FixScaleBatchNorm):
-                betas.append(m.beta)
-            elif isinstance(m, torch.nn.BatchNorm2d):
-                gammas.append(m.weight)
-                betas.append(m.bias)
-    return gammas, betas
+    """Trunk BatchNorm gammas (weight) and betas (bias)."""
+    bns = trunk_bns(model)
+    return [m.weight for m in bns], [m.bias for m in bns]
 
 
 def trunk_weight_params(model) -> list:
