@@ -100,15 +100,13 @@ static constexpr float kSgfPosProb = 0.05f;
 // this many plies.
 static constexpr int kSgfPosOscPlies = 20;
 
-// Empty and corner games play an even number of opening plies. A fraction
-// kLightOpeningProb of them choose each opening move with a light search
-// (kLightOpeningN visits, kLightOpeningK candidates), sampling a searched move
-// by WinrateWeight of its winrate. The rest sample the raw policy at a
-// temperature decaying linearly from kOpeningTempStart to 1.
-static constexpr float kLightOpeningProb = 0.25f;
-static constexpr int kLightOpeningN = 80;
-static constexpr int kLightOpeningK = 8;
-static constexpr float kOpeningTempStart = 1.5f;
+// Empty and corner games play N = floor(Exp(1) * kOpeningPlyScale) opening
+// plies (uncapped, any parity). The first n1 of them (NumLightOpeningMoves)
+// are light plies: kLightOpeningK Gumbel candidates, one visit each, sampled
+// by OpeningWeight of their winrate. The other n2 = N - n1 plies sample the raw
+// policy at a temperature decaying linearly from 1 + 1/n2 to 1.
+static constexpr float kOpeningPlyScale = 16.0f;
+static constexpr int kLightOpeningK = 10;
 
 // Whether the thread should continue running.
 static std::atomic<bool> running = true;
@@ -311,13 +309,21 @@ InitState GetInitState(Probability& probability, GoExploitReuseBuffer* buffer,
   return s0;
 }
 
-// Weight of a searched opening move with winrate `wr` (mover's view): winrates
-// >= .3 are used as is; below, wr^t with t going linearly from 1 at .3 to 4 at
-// 0.
-float WinrateWeight(float wr) {
-  wr = std::clamp(wr, 0.0f, 1.0f);
-  if (wr >= 0.3f) return wr;
-  return std::pow(wr, 1.0f + 3.0f * (0.3f - wr) / 0.3f);
+// Weight of a light-searched opening move with winrate `wr` (mover's view):
+// d = 1 - |2 wr - 1|; weight d for wr in [.4, .6], d^2 outside.
+float OpeningWeight(float wr) {
+  const float c = std::clamp(wr, 0.0f, 1.0f);
+  const float d = 1.0f - std::abs(2.0f * c - 1.0f);
+  const float w = (c >= 0.4f && c <= 0.6f) ? d : d * d;
+  return std::max(w, 1e-6f);
+}
+
+// Number of light plies among `n` opening plies: all of them for n <= 8, else
+// round(n * max(1/4, (8/n)^(ln 4 / ln 7.5))) (falls to 1/4 at n = 60).
+int NumLightOpeningMoves(int n) {
+  if (n <= 8) return n;
+  return static_cast<int>(std::lround(
+      n * std::max(0.25, std::pow(8.0 / n, std::log(4.0) / std::log(7.5)))));
 }
 
 std::string ToString(const ForkKind& kind) {
@@ -456,20 +462,22 @@ void Run(size_t seed, int thread_id, NNInterface* nn_interface,
             ? kMaxNumRawPolicyMoves
             : std::round(kMaxNumRawPolicyMoves *
                          std::pow(0.5f, init_state.move_num / 40.0f));
-    // Empty and corner games: even number of opening plies, light-search or
-    // decaying-temperature opening (see kLightOpeningProb).
+    // Empty and corner games: Exp-length opening, light plies then policy
+    // plies (see kOpeningPlyScale).
     const bool new_opening = init_state.kind == InitState::Kind::kEmpty ||
                              init_state.kind == InitState::Kind::kCorner;
-    const bool light_opening =
-        new_opening && probability.Uniform() < kLightOpeningProb;
     int const num_moves_raw_policy =
         !disable_sampling && max_raw_policy_moves > 0 &&
                 probability.Uniform() < kOpeningExploreProb
             ? (new_opening
-                   ? 2 * RandRange(probability.prng(), 0,
-                                   max_raw_policy_moves / 2 + 1)
+                   ? static_cast<int>(std::floor(probability.Exponential() *
+                                                 kOpeningPlyScale))
                    : RandRange(probability.prng(), 0, max_raw_policy_moves + 1))
             : 0;
+    int const num_light_opening_moves =
+        new_opening ? NumLightOpeningMoves(num_moves_raw_policy) : 0;
+    int const num_policy_opening_moves =
+        num_moves_raw_policy - num_light_opening_moves;
     // kOsc sgfpos starts: no down-bad reduction for the first kSgfPosOscPlies.
     const bool is_osc_start =
         init_state.sgfpos_index >= 0 &&
@@ -485,7 +493,8 @@ void Run(size_t seed, int thread_id, NNInterface* nn_interface,
         << "  Komi=" << init_state.board.komi()
         << "  Raw Policy Moves=" << num_moves_raw_policy
         << "  Tau Opening=" << tau_opening
-        << (new_opening ? (light_opening ? "  Opening=light" : "  Opening=temp")
+        << (new_opening ? "  Light Opening Moves=" +
+                              std::to_string(num_light_opening_moves)
                         : "")
         << (init_state.sgfpos_index >= 0
                 ? "  SgfPos=" + config.sgfpos[init_state.sgfpos_index].id
@@ -716,17 +725,19 @@ void Run(size_t seed, int thread_id, NNInterface* nn_interface,
       // Run and Profile Search.
       auto begin = std::chrono::steady_clock::now();
       GumbelResult gumbel_res = [&]() {
-        if (sampling_raw_policy && light_opening) {
+        if (sampling_raw_policy && game.num_moves() < num_light_opening_moves) {
+          // Light ply: kLightOpeningK Gumbel candidates, one visit each.
           GumbelResult res = gumbel_evaluator.SearchRoot(
               probability, game, node_table.get(), root_node, color_to_move,
               GumbelSearchParams::Builder()
-                  .set_n(kLightOpeningN)
+                  .set_n(kLightOpeningK)
                   .set_k(kLightOpeningK)
+                  .set_flat(true)
                   .set_tau(tau)
                   .set_nonroot_var_scale_prior_visits(
                       config.nonroot_var_scale_prior_visits)
                   .build());
-          // Sample a searched move by the winrate weight of its Q.
+          // Sample a searched move by the opening weight of its Q.
           absl::InlinedVector<std::pair<int, float>,
                               constants::kMaxMovesPerPosition>
               weights;
@@ -734,7 +745,7 @@ void Run(size_t seed, int thread_id, NNInterface* nn_interface,
           for (int a = 0; a < constants::kMaxMovesPerPosition; ++a) {
             if (NAction(root_node, a) == 0) continue;
             const float w =
-                WinrateWeight((QOutcome(root_node, a) + 1.0f) / 2.0f);
+                OpeningWeight((QOutcome(root_node, a) + 1.0f) / 2.0f);
             weights.push_back({a, w});
             total += w;
           }
@@ -745,14 +756,19 @@ void Run(size_t seed, int thread_id, NNInterface* nn_interface,
           }
           return res;
         }
+        if (sampling_raw_policy && new_opening) {
+          // Empty/corner policy plies: temperature decays linearly from
+          // 1 + 1/n2 on the first policy ply to 1 on the last.
+          const float t0 = 1.0f + 1.0f / num_policy_opening_moves;
+          const int j = game.num_moves() - num_light_opening_moves;
+          const float temp = t0 + (1.0f - t0) * j /
+                                      static_cast<float>(std::max(
+                                          num_policy_opening_moves - 1, 1));
+          return gumbel_evaluator.Sample(probability, game, root_node,
+                                         color_to_move, temp);
+        }
         if (sampling_raw_policy) {
-          // Empty/corner games: temperature decays linearly from
-          // kOpeningTempStart on the first opening ply to 1 on the last.
-          const float opening_temp =
-              new_opening ? kOpeningTempStart +
-                                (1.0f - kOpeningTempStart) * game.num_moves() /
-                                    std::max(num_moves_raw_policy - 1, 1)
-                          : tau_opening;
+          const float opening_temp = tau_opening;
           GumbelResult res = gumbel_evaluator.Sample(
               probability, game, root_node, color_to_move, opening_temp);
           for (int i = 0; i < kMaxEdgeResamples; ++i) {
@@ -1106,7 +1122,9 @@ void Run(size_t seed, int thread_id, NNInterface* nn_interface,
         init_state.sgfpos_index >= 0
             ? " sgfpos=" + config.sgfpos[init_state.sgfpos_index].id
             : "",
-        new_opening ? (light_opening ? " opening=light" : " opening=temp") : "",
+        new_opening
+            ? absl::StrCat(" light_opening_moves=", num_light_opening_moves)
+            : "",
         " raw_policy_moves=", num_moves_raw_policy);
     game_recorder->RecordGame(thread_id, init_state.board, game, move_infos,
                               start_note);

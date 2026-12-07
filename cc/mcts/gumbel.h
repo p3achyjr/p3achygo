@@ -51,6 +51,9 @@ struct GumbelSearchParams {
   float tau = 0.0f;
   // Prior visits for nonroot var-scaling PUCT. -1 disables var scaling.
   int nonroot_var_scale_prior_visits = 10;
+  // If true, no sequential halving: each of the k Gumbel candidates gets
+  // round(n / k) visits in a single round.
+  bool flat = false;
 
   // Forward-declared; defined below once GumbelSearchParams is complete.
   class Builder;
@@ -89,6 +92,10 @@ class GumbelSearchParams::Builder {
   }
   Builder& set_nonroot_var_scale_prior_visits(int v) {
     p_.nonroot_var_scale_prior_visits = v;
+    return *this;
+  }
+  Builder& set_flat(bool v) {
+    p_.flat = v;
     return *this;
   }
   GumbelSearchParams build() const { return p_; }
