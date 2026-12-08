@@ -82,7 +82,8 @@ NNInterface::NNInterface(int num_threads, int64_t timeout, size_t cache_size,
 
 NNInterface::NNInterface(int num_threads, size_t cache_size,
                          std::unique_ptr<Engine> engine, int engine_batch,
-                         WakeStrategy wake_strategy, int64_t timeout)
+                         WakeStrategy wake_strategy, int64_t timeout,
+                         bool pipelined)
     : num_registered_threads_(num_threads),
       num_threads_(num_threads),
       signal_kind_(SignalKind::kRoundFree),
@@ -96,6 +97,7 @@ NNInterface::NNInterface(int num_threads, size_t cache_size,
       num_shared_search_tasks_(1),
       waker_(MakeWaker(wake_strategy)),
       rf_engine_batch_(engine_batch),
+      rf_pipelined_(pipelined),
       rf_staged_(num_threads),
       rf_results_(num_threads),
       rf_ownership_(num_threads) {
@@ -104,12 +106,15 @@ NNInterface::NNInterface(int num_threads, size_t cache_size,
   CHECK(engine_batch >= 1 && engine_batch <= num_threads_)
       << "round-free NNInterface needs 1 <= engine_batch <= num_threads, got "
       << engine_batch << " / " << num_threads_;
+  CHECK(!pipelined || engine_->SupportsPipelining())
+      << "pipelined round-free NNInterface needs an engine that supports "
+         "pipelining (static TRT engine)";
   infer_thread_ = std::thread(&NNInterface::InferRoundFreeLoop, this);
 
   LOG(INFO) << "NNInterface Initialized (round-free, " << num_threads_
             << " threads, engine batch " << rf_engine_batch_ << ", timeout "
-            << timeout_ << "us). Engine Type: `"
-            << KindToString(engine_->kind()) << "`";
+            << timeout_ << "us, pipelined " << rf_pipelined_
+            << "). Engine Type: `" << KindToString(engine_->kind()) << "`";
 }
 
 NNInterface::~NNInterface() {
@@ -124,7 +129,8 @@ NNInterface::~NNInterface() {
     LOG(INFO) << "Round-free NNInterface: " << rf_rows_ << " rows in "
               << rf_batches_ << " engine runs, mean batch "
               << static_cast<double>(rf_rows_) / rf_batches_ << ", "
-              << infer_timeout_runs_ << " runs fired on the timeout";
+              << infer_timeout_runs_ << " runs fired on the timeout, "
+              << rf_overlapped_launches_ << " launched with a batch in flight";
   }
   if (infer_runs_ > 0) {
     LOG(INFO) << "NNInterface: " << infer_rows_ << " rows in " << infer_runs_
@@ -481,14 +487,26 @@ bool NNInterface::ShouldInfer() const {
 }
 
 /* static */ bool NNInterface::RoundFreeFull(NNInterface* self) {
+  // Threads with a row in flight cannot queue another one.
+  const int can_queue =
+      std::max(1, self->num_registered_threads_ - self->rf_num_in_flight_);
   return !self->running_.load(std::memory_order_acquire) ||
          static_cast<int>(self->rf_queue_.size()) >=
-             std::min(self->rf_engine_batch_, self->num_registered_threads_);
+             std::min(self->rf_engine_batch_, can_queue);
 }
 
 void NNInterface::InferRoundFreeLoop() {
   while (running_.load(std::memory_order_acquire)) {
-    InferRoundFree();
+    if (rf_pipelined_) {
+      InferRoundFreePipelined();
+    } else {
+      InferRoundFree();
+    }
+  }
+  if (!rf_in_flight_.empty()) {
+    engine_->WaitOutputs();
+    FinishRoundFreeBatch(rf_in_flight_, rf_in_flight_own_);
+    rf_in_flight_.clear();
   }
 }
 
@@ -524,6 +542,70 @@ void NNInterface::InferRoundFree() {
   engine_->RunInference(static_cast<int>(rows.size()));
   rf_rows_ += rows.size();
   ++rf_batches_;
+  FinishRoundFreeBatch(rows, ownership);
+}
+
+// Pipelined round-free step. On entry, rf_in_flight_ (if non-empty) is a batch
+// whose compute and output copy are queued on the engine's stream. Gathers the
+// next batch from the other threads, loads it into the host input buffer once
+// the in-flight batch's input copy is done, and queues it behind the in-flight
+// batch. Only then waits for the in-flight batch, copies its results out and
+// wakes its threads, and finally queues the new batch's output copy (after the
+// host output buffer has been read).
+void NNInterface::InferRoundFreePipelined() {
+  const bool in_flight = !rf_in_flight_.empty();
+  if (in_flight) {
+    mu_.Lock();
+    rf_num_in_flight_ = static_cast<int>(rf_in_flight_.size());
+    // May end with an empty queue: then only the in-flight batch finishes.
+    if (timeout_ > 0 && !RoundFreeFull(this)) {
+      infer_timeout_runs_ += !mu_.AwaitWithTimeout(
+          absl::Condition(&RoundFreeFull, this), absl::Microseconds(timeout_));
+    }
+  } else {
+    mu_.LockWhen(absl::Condition(&RoundFreeReady, this));
+    rf_num_in_flight_ = 0;
+    if (timeout_ > 0 && !RoundFreeFull(this)) {
+      infer_timeout_runs_ += !mu_.AwaitWithTimeout(
+          absl::Condition(&RoundFreeFull, this), absl::Microseconds(timeout_));
+    }
+  }
+  if (!running_.load(std::memory_order_acquire)) {
+    mu_.Unlock();
+    return;  // InferRoundFreeLoop finishes the in-flight batch.
+  }
+  absl::InlinedVector<int, constants::kMaxNumThreads> rows;
+  absl::InlinedVector<bool, constants::kMaxNumThreads> ownership;
+  while (!rf_queue_.empty() &&
+         static_cast<int>(rows.size()) < rf_engine_batch_) {
+    const int t = rf_queue_.front();
+    rf_queue_.pop_front();
+    rows.push_back(t);
+    ownership.push_back(thread_info_[t].wants_ownership);
+  }
+  mu_.Unlock();
+
+  if (!rows.empty()) {
+    if (in_flight) engine_->WaitInputsConsumed();
+    for (int i = 0; i < static_cast<int>(rows.size()); ++i) {
+      engine_->LoadBatch(i, rf_staged_[rows[i]]);
+    }
+    engine_->LaunchInference(static_cast<int>(rows.size()));
+    rf_rows_ += rows.size();
+    ++rf_batches_;
+    rf_overlapped_launches_ += in_flight;
+  }
+  if (in_flight) {
+    engine_->WaitOutputs();
+    FinishRoundFreeBatch(rf_in_flight_, rf_in_flight_own_);
+  }
+  if (!rows.empty()) engine_->LaunchOutputCopy();
+  rf_in_flight_ = std::move(rows);
+  rf_in_flight_own_ = std::move(ownership);
+}
+
+void NNInterface::FinishRoundFreeBatch(absl::Span<const int> rows,
+                                       absl::Span<const bool> ownership) {
   for (int i = 0; i < static_cast<int>(rows.size()); ++i) {
     engine_->GetBatch(i, rf_results_[rows[i]]);
     if (ownership[i]) engine_->GetOwnership(i, rf_ownership_[rows[i]]);

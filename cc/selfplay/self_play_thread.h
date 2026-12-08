@@ -1,6 +1,7 @@
 #ifndef SELF_PLAY_THREAD_H_
 #define SELF_PLAY_THREAD_H_
 
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -88,6 +89,8 @@ void Run(size_t seed, int thread_id, nn::NNInterface* nn_interface,
 
 void SignalStop();
 bool IsRunning();
+// Moves played by all self-play threads since process start.
+uint64_t NumMovesPlayed();
 
 }  // namespace selfplay
 

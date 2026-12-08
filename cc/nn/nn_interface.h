@@ -14,6 +14,7 @@
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/synchronization/mutex.h"
+#include "absl/types/span.h"
 #include "cc/constants/constants.h"
 #include "cc/core/probability.h"
 #include "cc/game/color.h"
@@ -165,10 +166,13 @@ class NNInterface final {
   // `engine_batch`, at most `num_threads`. With `timeout` > 0 (us), once a row
   // is queued the engine waits up to `timeout` for the queue to reach
   // min(engine_batch, registered threads) rows; with 0 it runs at once.
+  // `pipelined`: queue the next batch on the engine while the previous one is
+  // still running (needs engine->SupportsPipelining(), and more threads than
+  // `engine_batch` to fill it).
   NNInterface(int num_threads, size_t cache_size,
               std::unique_ptr<Engine> engine, int engine_batch,
               WakeStrategy wake_strategy = WakeStrategy::kGenCounter,
-              int64_t timeout = 0);
+              int64_t timeout = 0, bool pipelined = false);
   ~NNInterface();
 
   // Disable Copy
@@ -320,6 +324,11 @@ class NNInterface final {
   // Round-free inference loop: one batch per call.
   void InferRoundFreeLoop();
   void InferRoundFree() ABSL_LOCKS_EXCLUDED(mu_);
+  void InferRoundFreePipelined() ABSL_LOCKS_EXCLUDED(mu_);
+  // Copies out `rows`' results from the engine, sets res_ready, wakes them.
+  void FinishRoundFreeBatch(absl::Span<const int> rows,
+                            absl::Span<const bool> ownership)
+      ABSL_LOCKS_EXCLUDED(mu_);
   static bool RoundFreeReady(NNInterface* self);
   static bool RoundFreeFull(NNInterface* self);
 
@@ -360,6 +369,13 @@ class NNInterface final {
 
   // kRoundFree only.
   int rf_engine_batch_ = 0;
+  bool rf_pipelined_ = false;
+  // Pipelined: rows of the batch on the GPU whose results are not yet out.
+  // Inference thread only, except rf_num_in_flight_ (read by RoundFreeFull).
+  absl::InlinedVector<int, constants::kMaxNumThreads> rf_in_flight_;
+  absl::InlinedVector<bool, constants::kMaxNumThreads> rf_in_flight_own_;
+  int rf_num_in_flight_ ABSL_GUARDED_BY(mu_) = 0;
+  uint64_t rf_overlapped_launches_ = 0;  // launched with a batch in flight
   // Inference thread only: rows and engine runs, logged at destruction.
   uint64_t rf_rows_ = 0;
   uint64_t rf_batches_ = 0;
