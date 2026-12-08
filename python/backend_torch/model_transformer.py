@@ -25,6 +25,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from backend_torch.model_layers_common import act
+
 # 100.0 is appropriate for a 19x19 board (must be > 2 * pos_len to avoid aliasing).
 ROPE_THETA = 100.0
 
@@ -294,7 +296,7 @@ class TransformerBottleneckBlock(nn.Module):
     `input_channels` and `output_dim` should be equal so the residual works.
     `embed_dim` is the per-token width inside the transformer stack.
     `depthwise_size` > 0 adds a pre-activation depthwise residual after conv_down:
-    x = x + dw_conv(mish(dw_bn(x))).
+    x = x + dw_conv(act(dw_bn(x))), act = the model activation.
     """
 
     def __init__(
@@ -350,7 +352,7 @@ class TransformerBottleneckBlock(nn.Module):
         res = x
         x = self.conv_down(x)
         if self.depthwise_size > 0:
-            x = x + self.dw_conv(F.mish(self.dw_bn(x)))
+            x = x + self.dw_conv(act(self.dw_bn(x), self))
         for block in self.blocks:
             x = block(x)
         x = self.conv_up(x)

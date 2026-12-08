@@ -42,6 +42,20 @@ def mish(x: torch.Tensor) -> torch.Tensor:
     return F.mish(x)
 
 
+# Trunk/head activation: "mish" (default) or "silu", from the model config's
+# generic_arch["activation"]. P3achyGoModel sets `_act_silu` on all of its
+# submodules; each call site passes its module.
+ACTIVATIONS = ("mish", "silu")
+
+
+def act(x: torch.Tensor, module: nn.Module) -> torch.Tensor:
+    """The model activation: `mish` (eager, see above) or `F.silu`, which
+    torch.compile fuses."""
+    if getattr(module, "_act_silu", False):
+        return F.silu(x)
+    return mish(x)
+
+
 def make_conv(
     in_channels: int,
     out_channels: int,
@@ -250,7 +264,7 @@ class ConvPreActivation(nn.Module):
         self.conv = make_conv(in_channels, out_channels, kernel_size, use_bias=False)
 
     def forward(self, x: torch.Tensor, training: bool = False) -> torch.Tensor:
-        return self.conv(mish(self.bn(x)))
+        return self.conv(act(self.bn(x), self))
 
 
 class ConvPostActivation(nn.Module):
@@ -262,7 +276,7 @@ class ConvPostActivation(nn.Module):
         self.bn = make_bn(out_channels)  # normalises the *output* of the conv
 
     def forward(self, x: torch.Tensor, training: bool = False) -> torch.Tensor:
-        return mish(self.bn(self.conv(x)))
+        return act(self.bn(self.conv(x)), self)
 
 
 def make_conv_block(

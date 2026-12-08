@@ -881,6 +881,10 @@ def _block_output_channels(block_type: str, block_config: dict) -> int:
 
 
 def construct_trunk_from_generic_arch(generic_arch: dict, board_len: int = BOARD_LEN):
+    if generic_arch.get("activation", "mish") != "mish":
+        raise NotImplementedError(
+            f"activation {generic_arch['activation']!r}: only the torch backend supports it"
+        )
     blocks = []
     trunk_config = generic_arch["trunk"]
     for i, (block_type, block_config) in enumerate(trunk_config):

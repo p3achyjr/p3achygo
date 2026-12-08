@@ -186,7 +186,8 @@
     ],
     "policy_head_channels": 48,
     "value_head_channels": 48,
-    "c_val": 128
+    "c_val": 128,
+    "activation": "silu"
   },
   "games_first_gen": 5000,
   "games_per_gen": 5000,
@@ -237,5 +238,5 @@
   "nonroot_var_scale_prior_visits": -1,
   "muon_aurora": true,
   "lr_warmup": true,
-  "_note": "nbtres: 10 x (nbt 384/192, transformer_btl ed192 h6 x2, 1x1 proj) at c384, 23.88M params. Trained with --batch_renorm (rmax 3, dmax 5) on all trunk BNs, --trunk_bn_eps=1e-4, soft clip --trunk_bn_zclip=10 --trunk_bn_zclip_scope=post_transformer."
+  "_note": "nbtres: 10 x (nbt 384/192, transformer_btl ed192 h6 x2, 1x1 proj) at c384, 23.88M params, SiLU activation (generic_arch activation=silu). Trained with --batch_renorm (rmax 3, dmax 5) on all trunk BNs, --trunk_bn_eps=1e-4, soft clip --trunk_bn_zclip=10 --trunk_bn_zclip_scope=post_transformer."
 }
