@@ -386,6 +386,81 @@ def build_convmuon_param_groups(
 
 
 # ---------------------------------------------------------------------------
+# Device-side step skipping (no host sync). `skip` is a 0-dim bool tensor on
+# the params' device (True = this step's grads were non-finite), or None for
+# the plain ungated path. A gated scalar is a 0-dim fp32 tensor that equals
+# the Python scalar (rounded to fp32 exactly as a scalar argument would be)
+# when not skipped, so the not-skipped path is bitwise identical.
+# ---------------------------------------------------------------------------
+
+
+def _gated(skip: Optional[Tensor], value: float, skipped_value: float):
+    if skip is None:
+        return value
+    return torch.where(skip, skipped_value, value)
+
+
+def _gated_list(
+    skip: Tensor, values: List[float], skipped_value: float
+) -> List[Tensor]:
+    """One gated tensor per distinct value (values repeat across params)."""
+    cache: Dict[float, Tensor] = {}
+    out = []
+    for v in values:
+        if v not in cache:
+            cache[v] = torch.where(skip, skipped_value, v)
+        out.append(cache[v])
+    return out
+
+
+def _foreach_mul_gated_(
+    tensors: List[Tensor], factors: List[float], skip: Optional[Tensor]
+) -> None:
+    """tensors[i] *= factors[i], or *= 1 when skipped."""
+    if skip is None:
+        torch._foreach_mul_(tensors, factors)
+    else:
+        torch._foreach_mul_(tensors, _gated_list(skip, factors, 1.0))
+
+
+def _foreach_lerp_gated_(
+    selfs: List[Tensor], ends: List[Tensor], weight: float, skip: Optional[Tensor]
+) -> None:
+    """selfs <- lerp(selfs, ends, weight), or unchanged when skipped.
+
+    `_foreach_lerp_` with a tensor weight reads it back to the host (a sync),
+    so lerp with the Python weight out of place and blend:
+    selfs*skipped + new*kept. Exact when not skipped (old*0 + new*1 == new);
+    selfs and the zeroed grads are finite, so a skipped step keeps selfs."""
+    if skip is None:
+        torch._foreach_lerp_(selfs, ends, weight)
+        return
+    new = torch._foreach_lerp(selfs, ends, weight)
+    torch._foreach_mul_(new, _gated(skip, 1.0, 0.0))
+    torch._foreach_mul_(selfs, _gated(skip, 0.0, 1.0))
+    torch._foreach_add_(selfs, new)
+
+
+def _zero_grads_if(skip: Tensor, grads: List[Tensor]) -> None:
+    """grads <- 0 when skipped (they may hold inf/nan), unchanged otherwise.
+    nan_to_num is the identity on the finite grads of a non-skipped step. One
+    flat buffer per (dtype, device): cat / nan_to_num / mul / copy back, a few
+    kernels instead of one per param."""
+    buckets: Dict[tuple, List[Tensor]] = {}
+    for g in grads:
+        buckets.setdefault((g.dtype, g.device), []).append(g)
+    keep = torch.where(skip, 0.0, 1.0)
+    for gs in buckets.values():
+        flat = torch.cat([g.reshape(-1) for g in gs])
+        torch.nan_to_num_(flat, nan=0.0, posinf=0.0, neginf=0.0)
+        flat.mul_(keep)
+        views = [
+            v.view(g.shape) for v, g in zip(flat.split([g.numel() for g in gs]), gs)
+        ]
+        torch._foreach_copy_(gs, views)
+
+
+# ---------------------------------------------------------------------------
 # Optimizer
 # ---------------------------------------------------------------------------
 
@@ -435,7 +510,9 @@ class ConvMuon(Optimizer):
         self._wd_factors: Dict[int, WdTag] = dict(wd_factors or {})
         self._global_step = 0
         self._lr_schedule = None
-        self.last_grad_norm: float = 0.0
+        # Global grad norm from the last step: a device tensor when clipping ran
+        # (not synced to host), else 0.0.
+        self.last_grad_norm = 0.0
         # Norm control, off by default; see configure_norm_control().
         self._adaptive_params: list = []
         self._adaptive_ids: set = set()
@@ -716,12 +793,30 @@ class ConvMuon(Optimizer):
     # Step                                                               #
     # ------------------------------------------------------------------ #
 
+    def reconcile_skipped_steps(self, n: int) -> None:
+        """Undo the step-counter increments of `n` steps that `step(found_inf=...)`
+        skipped on device. Called with the skip count read back at the train
+        loop's log interval, so counters match a host-side skip in the long run
+        (between reads they run ahead by the skips not yet read back)."""
+        if n <= 0:
+            return
+        self._global_step -= n
+        for st in self.state.values():
+            if "step" in st:
+                st["step"] -= n
+
     @torch.no_grad()
-    def step(self, closure=None):
+    def step(self, closure=None, found_inf: Optional[Tensor] = None):
+        """`found_inf`: optional 0-dim device tensor (> 0 = this step's grads are
+        non-finite). When given, the skip happens on device with no host sync:
+        grads are zeroed and every state / param write is gated, so a skipped
+        step leaves params and optimizer state unchanged (Python step counters
+        still advance; see `reconcile_skipped_steps`)."""
         loss = None
         if closure is not None:
             with torch.enable_grad():
                 loss = closure()
+        skip = None if found_inf is None else (found_inf > 0)
 
         if self._lr_schedule is not None:
             lr = float(self._lr_schedule(self._global_step))
@@ -754,10 +849,13 @@ class ConvMuon(Optimizer):
         all_params = [
             p for g in self.param_groups for p in g["params"] if p.grad is not None
         ]
+        if skip is not None and all_params:
+            _zero_grads_if(skip, [p.grad for p in all_params])
         if self._global_clipnorm and all_params:
+            # Kept as a device tensor (no `.item()` sync); read at log time.
             self.last_grad_norm = torch.nn.utils.clip_grad_norm_(
                 all_params, self._global_clipnorm
-            ).item()
+            )
         else:
             self.last_grad_norm = 0.0
 
@@ -768,13 +866,15 @@ class ConvMuon(Optimizer):
 
         for group in self.param_groups:
             if group["group"] == "muon":
-                self._muon_step(group, group["lr"], lr_scale)
+                self._muon_step(group, group["lr"], lr_scale, skip)
             else:
-                self._adamw_step(group, group["lr"], lr_scale)
+                self._adamw_step(group, group["lr"], lr_scale, skip)
 
         return loss
 
-    def _muon_step(self, group: dict, lr: float, lr_scale: float):
+    def _muon_step(
+        self, group: dict, lr: float, lr_scale: float, skip: Optional[Tensor] = None
+    ):
         """Multi-tensor Muon update.
 
         - Pre-NS elementwise uses `_foreach_lerp_`.
@@ -819,7 +919,7 @@ class ConvMuon(Optimizer):
             bufs.append(state["buf"])
 
         # buf = buf*β + g*(1-β)  [EMA momentum]
-        torch._foreach_lerp_(bufs, grads, 1 - momentum_coeff)
+        _foreach_lerp_gated_(bufs, grads, 1 - momentum_coeff, skip)
         if nesterov:
             update_gs = list(torch._foreach_lerp(grads, bufs, momentum_coeff))
         else:
@@ -875,12 +975,16 @@ class ConvMuon(Optimizer):
             for p in params
         ]
 
-        torch._foreach_mul_(params, [1.0 - lr * wd for wd in wd_factors_list])
+        _foreach_mul_gated_(params, [1.0 - lr * wd for wd in wd_factors_list], skip)
         # `_foreach_add_` takes only a scalar alpha; pre-scale updates in place.
         torch._foreach_mul_(updates, [-a for a in adj_lrs])
+        if skip is not None:
+            torch._foreach_mul_(updates, _gated(skip, 1.0, 0.0))
         torch._foreach_add_(params, updates)
 
-    def _adamw_step(self, group: dict, lr: float, lr_scale: float):
+    def _adamw_step(
+        self, group: dict, lr: float, lr_scale: float, skip: Optional[Tensor] = None
+    ):
         """Multi-tensor AdamW update via `torch._foreach_*`."""
         beta1, beta2 = group["betas"]
         eps = group["eps"]
@@ -913,16 +1017,16 @@ class ConvMuon(Optimizer):
             bcs.append(math.sqrt(1 - beta2**t) / (1 - beta1**t))
 
         # m = m*β1 + g*(1-β1)
-        torch._foreach_lerp_(ms, grads, 1 - beta1)
+        _foreach_lerp_gated_(ms, grads, 1 - beta1, skip)
         # v = v*β2 + g²*(1-β2)
         grad_sq = torch._foreach_pow(grads, 2)
-        torch._foreach_lerp_(vs, grad_sq, 1 - beta2)
+        _foreach_lerp_gated_(vs, grad_sq, 1 - beta2, skip)
 
         # param *= (1 - lr * wd)  per-param scalar
         wd_factors_list = [
             self._wd_for(p) * self._wd_lr_scale(p, lr_scale) for p in params
         ]
-        torch._foreach_mul_(params, [1.0 - lr * wd for wd in wd_factors_list])
+        _foreach_mul_gated_(params, [1.0 - lr * wd for wd in wd_factors_list], skip)
         if self._center1_wd:
             # p * (1 - x) + x == 1 + (p - 1) * (1 - x): decay toward 1.
             c1 = [
@@ -931,11 +1035,19 @@ class ConvMuon(Optimizer):
                 if id(p) in self._center1_ids
             ]
             if c1:
-                torch._foreach_add_([p for p, _ in c1], [x for _, x in c1])
+                c1_params, c1_x = [p for p, _ in c1], [x for _, x in c1]
+                if skip is None:
+                    torch._foreach_add_(c1_params, c1_x)
+                else:
+                    torch._foreach_add_(c1_params, _gated_list(skip, c1_x, 0.0))
 
         # param += -lr * bias_corr * m / (sqrt(v) + eps)
         denom = torch._foreach_sqrt(vs)
         torch._foreach_add_(denom, eps)
+        if skip is not None:
+            # m is unchanged on a skipped step (finite: grads were zeroed before
+            # the lerp), so m * 0 zeroes the update; m * 1 is exact otherwise.
+            ms = torch._foreach_mul(ms, _gated(skip, 1.0, 0.0))
         torch._foreach_addcdiv_(params, ms, denom, [-lr * bc for bc in bcs])
 
 
@@ -960,6 +1072,8 @@ class TorchLossScaleOptimizer:
         self.inner_optimizer = inner
         self.scaler = torch.amp.GradScaler("cuda", init_scale=init_scale)
         self.initial_scale = init_scale
+        # 0-dim device tensor from the last apply() (> 0 = step skipped), or None.
+        self.last_found_inf = None
 
     def scale_loss(self, loss):
         return self.scaler.scale(loss)
@@ -968,8 +1082,25 @@ class TorchLossScaleOptimizer:
         # `grads`/`variables` ignored — keras LSO's contract was to assign
         # incoming grads then step, but pure-torch grads already live on
         # `param.grad`. Just unscale and step.
-        self.scaler.step(self.inner_optimizer)
+        inner = self.inner_optimizer
+        if not (self.scaler.is_enabled() and isinstance(inner, ConvMuon)):
+            self.last_found_inf = None
+            self.scaler.step(inner)
+            self.scaler.update()
+            return
+        # `scaler.step` reads found_inf with `.item()` (a host sync that drains
+        # the GPU queue every step). Instead keep it on device: unscale_ (no
+        # sync), let ConvMuon gate the step on it, update the scale (no sync).
+        self.scaler.unscale_(inner)
+        state = self.scaler._per_optimizer_states[id(inner)]
+        found_inf = sum(state["found_inf_per_device"].values())
+        self.last_found_inf = found_inf
+        inner.step(found_inf=found_inf)
         self.scaler.update()
+
+    def reconcile_skipped_steps(self, n: int) -> None:
+        if hasattr(self.inner_optimizer, "reconcile_skipped_steps"):
+            self.inner_optimizer.reconcile_skipped_steps(n)
 
     @property
     def dynamic_scale(self):
@@ -1012,10 +1143,10 @@ class TorchLossScaleOptimizer:
         self.inner_optimizer.learning_rate = value
 
     @property
-    def last_grad_norm(self) -> float:
+    def last_grad_norm(self):
         """Most-recent global grad norm computed by the inner optimizer's
-        `clip_grad_norm_` call. Available "for free" — no extra fp32 sum
-        in train_step needed."""
+        `clip_grad_norm_` call (a device tensor; `float()` it at log time).
+        Available "for free" — no extra fp32 sum in train_step needed."""
         return self.inner_optimizer.last_grad_norm
 
 

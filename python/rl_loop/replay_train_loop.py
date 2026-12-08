@@ -258,8 +258,14 @@ def _train_loop(golden_dir: Path, builder_proc=None):
         chunk_path, manifest = got
         batch_num = state["batch_num"]
         # drop_last: fixed batch shape, so cudagraph trees don't record a new graph per golden.
+        # Goldens mirrored from a run carry the exact record count as "samples";
+        # without it, len() reads the shuffler's .size sidecar.
         ds = ChunkDataset(
-            chunk_path, config.batch_size, num_workers=num_workers, drop_last=True
+            chunk_path,
+            config.batch_size,
+            num_workers=num_workers,
+            drop_last=True,
+            num_records=manifest.get("samples"),
         )
         num_batches = len(ds)
 
