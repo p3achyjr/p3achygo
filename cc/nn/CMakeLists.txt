@@ -35,6 +35,8 @@ endif()
 
 # Full implementation with TensorFlow
 add_library(nn_interface
+    nn_batcher.cc
+    nn_batcher.h
     nn_cache.cc
     nn_cache.h
     nn_interface.cc

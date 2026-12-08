@@ -80,7 +80,7 @@ int main(int argc, char** argv) {
     for (int i = 0; i < B; ++i) engine->GetBatch(i, ref[k][i]);
   }
 
-  // Pipelined: the order InferRoundFreePipelined uses.
+  // Pipelined: the order PipelinedBatcher::Step uses.
   bool ok = true;
   for (int k = 0; k <= K; ++k) {
     if (k < K) {

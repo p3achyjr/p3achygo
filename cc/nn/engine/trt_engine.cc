@@ -83,6 +83,8 @@ class TrtEngineImpl : public TrtEngine {
   // n rows each way, no CUDA graph). Static mode runs all batch_size_ rows.
   const bool dynamic_;
   int cur_batch_size_;  // batch dim currently set on the context
+  // LaunchInference was called and its LaunchOutputCopy not yet.
+  bool output_copy_pending_ = false;
   const std::string path_;
   const int version_;
 
@@ -304,6 +306,9 @@ void TrtEngineImpl::RunInference(int batch_size) {
 // launch falls back to enqueueV3; the graph is re-captured only by
 // RunInference (capture needs an idle stream).
 void TrtEngineImpl::LaunchInference(int batch_size) {
+  CHECK(!output_copy_pending_)
+      << "LaunchInference called again before LaunchOutputCopy";
+  output_copy_pending_ = true;
   const int n = dynamic_ ? batch_size : batch_size_;
   CHECK(n >= 1 && n <= batch_size_)
       << "RunInference batch " << n << " not in [1, " << batch_size_ << "]";
@@ -357,6 +362,8 @@ void TrtEngineImpl::LaunchInference(int batch_size) {
 
 // Enqueues the output copies of the batch last passed to LaunchInference.
 void TrtEngineImpl::LaunchOutputCopy() {
+  CHECK(output_copy_pending_) << "LaunchOutputCopy without LaunchInference";
+  output_copy_pending_ = false;
   const int n = cur_batch_size_;
   BufferHandle output_pi_logits = buf_map_[nn::trt::output::kPiLogitsName];
   BufferHandle output_pi_probs = buf_map_[nn::trt::output::kPiProbsName];

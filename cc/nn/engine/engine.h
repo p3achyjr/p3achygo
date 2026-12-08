@@ -47,6 +47,9 @@ class Engine {
   // so the host input buffer may be overwritten) -> LoadBatch rows ->
   // LaunchInference(n) -> read the previous batch's outputs ->
   // LaunchOutputCopy() -> later WaitOutputs() -> GetBatch rows.
+  // All steps go on one stream, so the GPU runs them in the order called.
+  // Each LaunchInference must be followed by its LaunchOutputCopy before the
+  // next LaunchInference.
   virtual bool SupportsPipelining() { return false; }
   virtual void WaitInputsConsumed() {}
   virtual void LaunchInference(int batch_size) {}

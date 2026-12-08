@@ -30,9 +30,10 @@
 
 ABSL_FLAG(std::string, model_path, "", "Path to model.");
 ABSL_FLAG(int, num_threads, 1, "Number of threads to use.");
-ABSL_FLAG(int, nn_pipeline_batch, 0,
-          "0 = off: one engine row per thread, a batch runs when every "
-          "thread has loaded. N > 0: threads queue rows into a static TRT "
+ABSL_FLAG(int, nn_batch_size, 0,
+          "0: engine batch = --num_threads, one engine row per thread, a "
+          "batch runs when every thread has loaded. N > 0: threads queue "
+          "rows into a static TRT "
           "engine of batch N, and the next batch is queued on the GPU while "
           "the previous one runs. Needs --num_threads > N (2N fills every "
           "batch). The batch fill wait (--nn_timeout_us) overlaps the running "
@@ -245,19 +246,19 @@ int main(int argc, char** argv) {
             << " threads.";
 
   // initialize NN evaluator.
-  const int pipeline_batch = absl::GetFlag(FLAGS_nn_pipeline_batch);
-  CHECK(pipeline_batch == 0 || pipeline_batch < num_threads)
-      << "--nn_pipeline_batch (" << pipeline_batch
+  const int nn_batch_size = absl::GetFlag(FLAGS_nn_batch_size);
+  CHECK(nn_batch_size == 0 || nn_batch_size < num_threads)
+      << "--nn_batch_size (" << nn_batch_size
       << ") must be less than --num_threads (" << num_threads << ")";
   std::unique_ptr<nn::Engine> engine =
       nn::CreateEngine(nn::KindFromEnginePath(model_path), model_path,
-                       pipeline_batch > 0 ? pipeline_batch : num_threads,
+                       nn_batch_size > 0 ? nn_batch_size : num_threads,
                        nn::GetVersionFromModelPath(model_path));
   std::unique_ptr<nn::NNInterface> nn_interface =
-      pipeline_batch > 0
+      nn_batch_size > 0
           ? std::make_unique<nn::NNInterface>(
                 num_threads, constants::kDefaultNNCacheSize, std::move(engine),
-                pipeline_batch, nn::NNInterface::WakeStrategy::kGenCounter,
+                nn_batch_size, nn::NNInterface::WakeStrategy::kGenCounter,
                 absl::GetFlag(FLAGS_nn_timeout_us), /*pipelined=*/true)
           : std::make_unique<nn::NNInterface>(
                 num_threads, absl::GetFlag(FLAGS_nn_timeout_us),
