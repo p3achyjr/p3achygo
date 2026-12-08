@@ -5,7 +5,6 @@
 #include <sys/stat.h>
 
 #include <cctype>
-#include <chrono>
 #include <cstring>
 #include <fstream>
 #include <sstream>
@@ -31,24 +30,13 @@
 
 ABSL_FLAG(std::string, model_path, "", "Path to model.");
 ABSL_FLAG(int, num_threads, 1, "Number of threads to use.");
-ABSL_FLAG(bool, nn_round_free, false,
-          "Round-free NNInterface: threads queue rows at any time, the "
-          "inference thread runs up to --nn_engine_batch queued rows. With "
-          "--nn_dynamic_engine, needs a TRT engine with a dynamic batch dim.");
-ABSL_FLAG(bool, nn_dynamic_engine, true,
-          "Round-free only: run only the queued rows (dynamic TRT shapes, no "
-          "CUDA graphs). false = static engine at --nn_engine_batch with CUDA "
-          "graphs; rows past the queued ones are computed and dropped.");
-ABSL_FLAG(int, nn_engine_batch, 0,
-          "Round-free only: max rows per engine run (0 = --num_threads).");
-ABSL_FLAG(bool, nn_rf_pipeline, false,
-          "Round-free only (static engine, --nonn_dynamic_engine): queue the "
-          "next batch on the GPU while the previous one runs. Needs "
-          "--num_threads > --nn_engine_batch (2x fills every batch). The batch "
-          "fill wait (--nn_timeout_us) then overlaps the running batch, so it "
-          "can be longer (3000 tested with a ~4.6 ms engine).");
-ABSL_FLAG(int, stats_interval_s, 30,
-          "Log total moves played every this many seconds (0 = off).");
+ABSL_FLAG(int, nn_pipeline_batch, 0,
+          "0 = off: one engine row per thread, a batch runs when every "
+          "thread has loaded. N > 0: threads queue rows into a static TRT "
+          "engine of batch N, and the next batch is queued on the GPU while "
+          "the previous one runs. Needs --num_threads > N (2N fills every "
+          "batch). The batch fill wait (--nn_timeout_us) overlaps the running "
+          "batch, so it can be longer (3000 tested with a ~4.6 ms engine).");
 ABSL_FLAG(int, nn_timeout_us, 400,
           "NNInterface batching timeout (us): how long the inference thread "
           "waits for every search thread to load a leaf before running a "
@@ -257,22 +245,20 @@ int main(int argc, char** argv) {
             << " threads.";
 
   // initialize NN evaluator.
-  const bool round_free = absl::GetFlag(FLAGS_nn_round_free);
-  const int engine_batch = absl::GetFlag(FLAGS_nn_engine_batch) > 0
-                               ? absl::GetFlag(FLAGS_nn_engine_batch)
-                               : num_threads;
+  const int pipeline_batch = absl::GetFlag(FLAGS_nn_pipeline_batch);
+  CHECK(pipeline_batch == 0 || pipeline_batch < num_threads)
+      << "--nn_pipeline_batch (" << pipeline_batch
+      << ") must be less than --num_threads (" << num_threads << ")";
   std::unique_ptr<nn::Engine> engine =
       nn::CreateEngine(nn::KindFromEnginePath(model_path), model_path,
-                       round_free ? engine_batch : num_threads,
-                       nn::GetVersionFromModelPath(model_path),
-                       round_free && absl::GetFlag(FLAGS_nn_dynamic_engine));
+                       pipeline_batch > 0 ? pipeline_batch : num_threads,
+                       nn::GetVersionFromModelPath(model_path));
   std::unique_ptr<nn::NNInterface> nn_interface =
-      round_free
+      pipeline_batch > 0
           ? std::make_unique<nn::NNInterface>(
                 num_threads, constants::kDefaultNNCacheSize, std::move(engine),
-                engine_batch, nn::NNInterface::WakeStrategy::kGenCounter,
-                absl::GetFlag(FLAGS_nn_timeout_us),
-                absl::GetFlag(FLAGS_nn_rf_pipeline))
+                pipeline_batch, nn::NNInterface::WakeStrategy::kGenCounter,
+                absl::GetFlag(FLAGS_nn_timeout_us), /*pipelined=*/true)
           : std::make_unique<nn::NNInterface>(
                 num_threads, absl::GetFlag(FLAGS_nn_timeout_us),
                 constants::kDefaultNNCacheSize, std::move(engine));
@@ -391,26 +377,8 @@ int main(int argc, char** argv) {
 
   LOG(INFO) << "Spawned " << num_threads << " threads.";
 
-  const int stats_interval_s = absl::GetFlag(FLAGS_stats_interval_s);
-  std::thread stats_thread([stats_interval_s] {
-    if (stats_interval_s <= 0) return;
-    const auto start = std::chrono::steady_clock::now();
-    auto next = start;
-    while (selfplay::IsRunning()) {
-      std::this_thread::sleep_for(std::chrono::milliseconds(200));
-      const auto now = std::chrono::steady_clock::now();
-      if (now < next) continue;
-      next += std::chrono::seconds(stats_interval_s);
-      LOG(INFO) << absl::StrFormat(
-          "SPSTATS t=%.1f moves=%d",
-          std::chrono::duration<double>(now - start).count(),
-          selfplay::NumMovesPlayed());
-    }
-  });
-
   // Block until we receive signal from stdin.
   WaitForSignal();
-  stats_thread.join();
 
   for (auto& thread : threads) {
     thread.join();

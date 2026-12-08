@@ -110,7 +110,6 @@ static constexpr int kLightOpeningK = 10;
 
 // Whether the thread should continue running.
 static std::atomic<bool> running = true;
-static std::atomic<uint64_t> num_moves_played = 0;
 
 void AddNewInitState(ReuseBuffer* buffer, const Game& game, const Board& board,
                      Color color_to_move, int abs_move_num,
@@ -904,7 +903,6 @@ void Run(size_t seed, int thread_id, NNInterface* nn_interface,
 
       // Play move, and calculate PA regions if we hit a checkpoint.
       game.PlayMove(move, color_to_move);
-      num_moves_played.fetch_add(1, std::memory_order_relaxed);
       if (std::find(std::begin(kComputePAMoveNums),
                     std::end(kComputePAMoveNums),
                     game.num_moves()) != std::end(kComputePAMoveNums)) {
@@ -1147,10 +1145,6 @@ void Run(size_t seed, int thread_id, NNInterface* nn_interface,
 void SignalStop() { running.store(false, std::memory_order_release); }
 
 bool IsRunning() { return running.load(std::memory_order_acquire); }
-
-uint64_t NumMovesPlayed() {
-  return num_moves_played.load(std::memory_order_relaxed);
-}
 
 }  // namespace selfplay
 
