@@ -11,7 +11,11 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdlib>
+#include <deque>
+#include <functional>
+#include <mutex>
 #include <random>
 #include <thread>
 #include <vector>
@@ -94,12 +98,159 @@ class EchoEngine final : public Engine {
   std::atomic<bool> bad_row_{false};
 };
 
+// Echo engine for pipelined use. Models a CUDA stream: a thread runs queued
+// ops in order, with jitter. Host input `in_` is read only by the input-copy
+// op, host output `out_` written only by the output-copy op. Flags a host
+// write to `in_` while an input copy is pending, a host read of `out_` while
+// an output copy is pending, and any row it did not compute.
+class StreamEchoEngine final : public Engine {
+ public:
+  explicit StreamEchoEngine(int batch_size)
+      : batch_size_(batch_size),
+        in_(batch_size, -1.0f),
+        dev_in_(batch_size, -1.0f),
+        dev_out_(batch_size, -1.0f),
+        out_(batch_size, -1.0f),
+        stream_([this] { RunStream(); }) {}
+  ~StreamEchoEngine() {
+    {
+      std::lock_guard<std::mutex> l(mu_);
+      done_ = true;
+    }
+    cv_.notify_all();
+    stream_.join();
+  }
+
+  Kind kind() override { return Kind::kUnknown; }
+  std::string path() override { return "stream-echo"; }
+  bool SupportsPipelining() override { return true; }
+
+  void LoadBatch(int i, const GoFeatures& f) override {
+    if (i < 0 || i >= batch_size_ || completed_.load() < h2d_seq_) {
+      bad_row_.store(true);
+      return;
+    }
+    in_[i] = f.komi;
+    ++loaded_;
+  }
+  void RunInference(int n) override {
+    LaunchInference(n);
+    LaunchOutputCopy();
+    WaitOutputs();
+  }
+  void WaitInputsConsumed() override { WaitFor(h2d_seq_); }
+  void LaunchInference(int) override {
+    const int rows = loaded_;
+    loaded_ = 0;
+    max_rows_ = std::max(max_rows_, rows);
+    if (rows > 1) multi_row_batches_.fetch_add(1);
+    batches_.fetch_add(1);
+    h2d_seq_ = Enqueue([this, rows] {
+      for (int i = 0; i < batch_size_; ++i) {
+        dev_in_[i] = i < rows ? in_[i] : -1.0f;
+        std::this_thread::yield();
+      }
+    });
+    Enqueue([this] {
+      std::this_thread::sleep_for(std::chrono::microseconds(jitter_() % 300));
+      for (int i = 0; i < batch_size_; ++i) dev_out_[i] = dev_in_[i];
+    });
+  }
+  void LaunchOutputCopy() override {
+    d2h_seq_ = Enqueue([this] {
+      for (int i = 0; i < batch_size_; ++i) {
+        out_[i] = dev_out_[i];
+        std::this_thread::yield();
+      }
+    });
+  }
+  void WaitOutputs() override { WaitFor(d2h_seq_); }
+  void GetBatch(int i, NNInferResult& r) override {
+    if (i < 0 || i >= batch_size_ || out_[i] < 0 ||
+        completed_.load() < d2h_seq_)
+      bad_row_.store(true);
+    r = NNInferResult{};
+    r.move_logits.fill(out_[i]);
+    r.move_probs.fill(out_[i]);
+    r.opt_move_probs.fill(out_[i]);
+    r.value_probs.fill(out_[i]);
+  }
+  void GetOwnership(int i,
+                    std::array<float, constants::kNumBoardLocs>& own) override {
+    if (i < 0 || i >= batch_size_ || out_[i] < 0 ||
+        completed_.load() < d2h_seq_)
+      bad_row_.store(true);
+    own.fill(out_[i] + 0.5f);
+  }
+
+  bool bad_row() const { return bad_row_.load(); }
+  int max_rows() const { return max_rows_; }
+  int64_t batches() const { return batches_.load(); }
+  int64_t multi_row_batches() const { return multi_row_batches_.load(); }
+
+ private:
+  int64_t Enqueue(std::function<void()> op) {
+    int64_t seq;
+    {
+      std::lock_guard<std::mutex> l(mu_);
+      ops_.push_back(std::move(op));
+      seq = ++enqueued_;
+    }
+    cv_.notify_all();
+    return seq;
+  }
+  void WaitFor(int64_t seq) {
+    while (completed_.load() < seq) std::this_thread::yield();
+  }
+  void RunStream() {
+    while (true) {
+      std::function<void()> op;
+      {
+        std::unique_lock<std::mutex> l(mu_);
+        cv_.wait(l, [this] { return done_ || !ops_.empty(); });
+        if (ops_.empty()) return;
+        op = std::move(ops_.front());
+        ops_.pop_front();
+      }
+      std::this_thread::sleep_for(std::chrono::microseconds(jitter_() % 50));
+      op();
+      completed_.fetch_add(1);
+    }
+  }
+
+  const int batch_size_;
+  // in_: host thread writes, stream reads. out_: stream writes, host reads.
+  std::vector<float> in_;
+  std::vector<float> dev_in_;
+  std::vector<float> dev_out_;
+  std::vector<float> out_;
+  // Inference thread only.
+  int loaded_ = 0;
+  int max_rows_ = 0;
+  int64_t h2d_seq_ = 0;
+  int64_t d2h_seq_ = 0;
+  std::atomic<int64_t> batches_{0};
+  std::atomic<int64_t> multi_row_batches_{0};
+  std::atomic<bool> bad_row_{false};
+  // Stream.
+  std::mt19937 jitter_{12345};  // stream thread only
+  std::mutex mu_;
+  std::condition_variable cv_;
+  std::deque<std::function<void()>> ops_;
+  int64_t enqueued_ = 0;
+  bool done_ = false;
+  std::atomic<int64_t> completed_{0};
+  std::thread stream_;
+};
+
+template <typename EngineT>
 void RunRoundFreeStress(int num_threads, int engine_batch, size_t cache_size,
-                        NNInterface::WakeStrategy wake, int64_t timeout = 0) {
-  auto* engine = new EchoEngine(engine_batch);
+                        NNInterface::WakeStrategy wake, int64_t timeout = 0,
+                        bool pipelined = false) {
+  auto* engine = new EngineT(engine_batch);
   NNInterface nn_interface(num_threads, cache_size,
                            std::unique_ptr<Engine>(engine), engine_batch, wake,
-                           timeout);
+                           timeout, pipelined);
   CHECK(nn_interface.signal_kind() == NNInterface::SignalKind::kRoundFree);
   std::atomic<bool> stop{false};
   std::atomic<int> wrong{0};
@@ -148,6 +299,7 @@ void RunRoundFreeStress(int num_threads, int engine_batch, size_t cache_size,
 
   INFO("threads=" << num_threads << " batch=" << engine_batch
                   << " cache=" << cache_size << " wake=" << int(wake)
+                  << " timeout=" << timeout << " pipelined=" << pipelined
                   << " calls=" << calls.load()
                   << " batches=" << engine->batches()
                   << " multi_row_batches=" << engine->multi_row_batches()
@@ -167,17 +319,34 @@ TEST_CASE("NNInterface round-free: thread / batch / cache / wake sweep") {
   for (auto wake : {NNInterface::WakeStrategy::kGenCounter,
                     NNInterface::WakeStrategy::kMutex}) {
     for (size_t cache_size : {size_t{0}, size_t{4096}}) {
-      RunRoundFreeStress(/*num_threads=*/2, /*engine_batch=*/1, cache_size,
-                         wake);
-      RunRoundFreeStress(/*num_threads=*/32, /*engine_batch=*/16, cache_size,
-                         wake);
-      RunRoundFreeStress(/*num_threads=*/64, /*engine_batch=*/64, cache_size,
-                         wake);
+      RunRoundFreeStress<EchoEngine>(/*num_threads=*/2, /*engine_batch=*/1,
+                                     cache_size, wake);
+      RunRoundFreeStress<EchoEngine>(/*num_threads=*/32, /*engine_batch=*/16,
+                                     cache_size, wake);
+      RunRoundFreeStress<EchoEngine>(/*num_threads=*/64, /*engine_batch=*/64,
+                                     cache_size, wake);
       // Batch-fill wait.
-      RunRoundFreeStress(/*num_threads=*/32, /*engine_batch=*/16, cache_size,
-                         wake, /*timeout=*/500);
-      RunRoundFreeStress(/*num_threads=*/64, /*engine_batch=*/64, cache_size,
-                         wake, /*timeout=*/2000);
+      RunRoundFreeStress<EchoEngine>(/*num_threads=*/32, /*engine_batch=*/16,
+                                     cache_size, wake, /*timeout=*/500);
+      RunRoundFreeStress<EchoEngine>(/*num_threads=*/64, /*engine_batch=*/64,
+                                     cache_size, wake, /*timeout=*/2000);
+    }
+  }
+}
+
+TEST_CASE("NNInterface round-free: pipelined, stream-modelled engine") {
+  for (auto wake : {NNInterface::WakeStrategy::kGenCounter,
+                    NNInterface::WakeStrategy::kMutex}) {
+    for (size_t cache_size : {size_t{0}, size_t{4096}}) {
+      for (int64_t timeout : {int64_t{0}, int64_t{500}}) {
+        for (auto [threads, batch] :
+             {std::pair{2, 1}, std::pair{8, 4}, std::pair{32, 16},
+              std::pair{64, 16}, std::pair{24, 16}}) {
+          RunRoundFreeStress<StreamEchoEngine>(threads, batch, cache_size, wake,
+                                               timeout,
+                                               /*pipelined=*/true);
+        }
+      }
     }
   }
 }

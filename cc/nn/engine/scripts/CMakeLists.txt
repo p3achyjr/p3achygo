@@ -72,4 +72,18 @@ if(BUILD_BINARIES AND USE_CUDA AND USE_TENSORRT)
         absl::check
         absl::str_format
     )
+
+    # Pipelined TRT steps vs RunInference.
+    add_executable(pipeline_check pipeline_check.cc)
+    target_link_libraries(pipeline_check PRIVATE
+        engine_factory
+        go_dataset
+        trt_engine
+        absl::flags
+        absl::flags_parse
+        absl::log
+        absl::log_initialize
+        absl::check
+        absl::str_format
+    )
 endif()

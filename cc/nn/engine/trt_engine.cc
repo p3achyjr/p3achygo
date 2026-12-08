@@ -47,6 +47,16 @@ class TrtEngineImpl : public TrtEngine {
   void GetOwnership(int batch_id,
                     std::array<float, constants::kNumBoardLocs>& own) override;
 
+  // Static engines only: a dynamic engine's setInputShape would change the
+  // context while a previous batch is still queued on the stream.
+  bool SupportsPipelining() override { return !dynamic_; }
+  void WaitInputsConsumed() override {
+    CUDA_OK(cudaEventSynchronize(inputs_consumed_));
+  }
+  void LaunchInference(int batch_size) override;
+  void LaunchOutputCopy() override;
+  void WaitOutputs() override { CUDA_OK(cudaEventSynchronize(outputs_ready_)); }
+
  private:
   struct BufferHandle {
     size_t size;  // bytes, at the full batch size
@@ -73,6 +83,8 @@ class TrtEngineImpl : public TrtEngine {
   // n rows each way, no CUDA graph). Static mode runs all batch_size_ rows.
   const bool dynamic_;
   int cur_batch_size_;  // batch dim currently set on the context
+  // LaunchInference was called and its LaunchOutputCopy not yet.
+  bool output_copy_pending_ = false;
   const std::string path_;
   const int version_;
 
@@ -91,6 +103,10 @@ class TrtEngineImpl : public TrtEngine {
   bool should_retry_capture_ = false;
   cudaGraph_t cuda_graph_{};
   cudaGraphExec_t cuda_graph_exec_{};
+
+  // Pipelined use: recorded after a batch's input copies / output copies.
+  cudaEvent_t inputs_consumed_{};
+  cudaEvent_t outputs_ready_{};
 };
 
 TrtEngineImpl::TrtEngineImpl(std::string path, int batch_size, int version,
@@ -129,6 +145,8 @@ TrtEngineImpl::TrtEngineImpl(std::string path, int batch_size, int version,
 
   // Create stream.
   cudaStreamCreate(&stream_);
+  CUDA_OK(cudaEventCreateWithFlags(&inputs_consumed_, cudaEventDisableTiming));
+  CUDA_OK(cudaEventCreateWithFlags(&outputs_ready_, cudaEventDisableTiming));
   for (int i = 0; i < engine_->getNbIOTensors(); ++i) {
     const char* name = engine_->getIOTensorName(i);
     nv::Dims dims = engine_->getTensorShape(name);
@@ -208,6 +226,8 @@ TrtEngineImpl::~TrtEngineImpl() {
   }
 
   DestroyGraph();
+  cudaEventDestroy(inputs_consumed_);
+  cudaEventDestroy(outputs_ready_);
 }
 
 void TrtEngineImpl::DestroyGraph() {
@@ -272,6 +292,23 @@ void TrtEngineImpl::LoadBatch(int batch_id, const GoFeatures& features) {
 }
 
 void TrtEngineImpl::RunInference(int batch_size) {
+  LaunchInference(batch_size);
+  LaunchOutputCopy();
+  cudaStreamSynchronize(stream_);
+
+  if (should_retry_capture_) {
+    should_retry_capture_ = false;
+    TryCaptureGraph();
+  }
+}
+
+// Enqueues the input copies and the compute. Does not wait. A failed graph
+// launch falls back to enqueueV3; the graph is re-captured only by
+// RunInference (capture needs an idle stream).
+void TrtEngineImpl::LaunchInference(int batch_size) {
+  CHECK(!output_copy_pending_)
+      << "LaunchInference called again before LaunchOutputCopy";
+  output_copy_pending_ = true;
   const int n = dynamic_ ? batch_size : batch_size_;
   CHECK(n >= 1 && n <= batch_size_)
       << "RunInference batch " << n << " not in [1, " << batch_size_ << "]";
@@ -293,23 +330,13 @@ void TrtEngineImpl::RunInference(int batch_size) {
   BufferHandle input_features = buf_map_[nn::trt::input::kFeaturesName];
   BufferHandle input_scores = buf_map_[nn::trt::input::kScoresName];
 
-  // Outputs.
-  BufferHandle output_pi_logits = buf_map_[nn::trt::output::kPiLogitsName];
-  BufferHandle output_pi_probs = buf_map_[nn::trt::output::kPiProbsName];
-  BufferHandle output_outcome = buf_map_[nn::trt::output::kOutcomeName];
-  BufferHandle output_own = buf_map_[nn::trt::output::kOwnershipName];
-  BufferHandle output_score = buf_map_[nn::trt::output::kScoreName];
-  BufferHandle output_opt_logits = buf_map_[nn::trt::output::kOptPiLogitsName];
-  BufferHandle output_err2_outcome =
-      buf_map_[nn::trt::output::kErrSquaredOutcome];
-  BufferHandle output_mcts_dist = buf_map_[nn::trt::output::kMctsDistName];
-
   cudaMemcpyAsync(input_planes.device_buf, input_planes.host_buf,
                   NumBytes(input_planes, n), cudaMemcpyHostToDevice, stream_);
   cudaMemcpyAsync(input_features.device_buf, input_features.host_buf,
                   NumBytes(input_features, n), cudaMemcpyHostToDevice, stream_);
   cudaMemcpyAsync(input_scores.device_buf, input_scores.host_buf,
                   NumBytes(input_scores, n), cudaMemcpyHostToDevice, stream_);
+  CUDA_OK(cudaEventRecord(inputs_consumed_, stream_));
   if (cuda_graph_initialized_) {
     auto err = cudaGraphLaunch(cuda_graph_exec_, stream_);
     if (err != cudaSuccess) {
@@ -331,6 +358,23 @@ void TrtEngineImpl::RunInference(int batch_size) {
   } else {
     CHECK(exec_context_->enqueueV3(stream_));
   }
+}
+
+// Enqueues the output copies of the batch last passed to LaunchInference.
+void TrtEngineImpl::LaunchOutputCopy() {
+  CHECK(output_copy_pending_) << "LaunchOutputCopy without LaunchInference";
+  output_copy_pending_ = false;
+  const int n = cur_batch_size_;
+  BufferHandle output_pi_logits = buf_map_[nn::trt::output::kPiLogitsName];
+  BufferHandle output_pi_probs = buf_map_[nn::trt::output::kPiProbsName];
+  BufferHandle output_outcome = buf_map_[nn::trt::output::kOutcomeName];
+  BufferHandle output_own = buf_map_[nn::trt::output::kOwnershipName];
+  BufferHandle output_score = buf_map_[nn::trt::output::kScoreName];
+  BufferHandle output_opt_logits = buf_map_[nn::trt::output::kOptPiLogitsName];
+  BufferHandle output_err2_outcome =
+      buf_map_[nn::trt::output::kErrSquaredOutcome];
+  BufferHandle output_mcts_dist = buf_map_[nn::trt::output::kMctsDistName];
+
   cudaMemcpyAsync(output_pi_logits.host_buf, output_pi_logits.device_buf,
                   NumBytes(output_pi_logits, n), cudaMemcpyDeviceToHost,
                   stream_);
@@ -354,12 +398,7 @@ void TrtEngineImpl::RunInference(int batch_size) {
                     NumBytes(output_mcts_dist, n), cudaMemcpyDeviceToHost,
                     stream_);
   }
-  cudaStreamSynchronize(stream_);
-
-  if (should_retry_capture_) {
-    should_retry_capture_ = false;
-    TryCaptureGraph();
-  }
+  CUDA_OK(cudaEventRecord(outputs_ready_, stream_));
 }
 
 void TrtEngineImpl::GetBatch(int batch_id, NNInferResult& result) {

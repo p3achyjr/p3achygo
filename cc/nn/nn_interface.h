@@ -3,9 +3,7 @@
 
 #include <array>
 #include <atomic>
-#include <deque>
 #include <optional>
-#include <thread>
 #include <vector>
 
 #include "absl/container/flat_hash_map.h"
@@ -13,13 +11,13 @@
 #include "absl/hash/hash.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
-#include "absl/synchronization/mutex.h"
 #include "cc/constants/constants.h"
 #include "cc/core/probability.h"
 #include "cc/game/color.h"
 #include "cc/game/game.h"
 #include "cc/game/symmetry.h"
 #include "cc/nn/engine/engine.h"
+#include "cc/nn/nn_batcher.h"
 #include "cc/nn/nn_cache.h"
 
 namespace tensorflow {
@@ -28,54 +26,6 @@ class Tensor;
 }  // namespace tensorflow
 
 namespace nn {
-
-// Helper predicate for absl::Condition used by MutexWaker.
-inline bool ResReadyTrue(std::atomic<bool>* r) {
-  return r->load(std::memory_order_acquire);
-}
-
-// Abstract wakeup helper. Workers call Wait() after releasing mu_; Infer()
-// calls NotifyAll() before releasing mu_.
-class Waker {
- public:
-  virtual ~Waker() = default;
-  // Called WITHOUT mu held. Blocks until res_ready is true.
-  virtual void Wait(std::atomic<bool>& res_ready, absl::Mutex& mu) = 0;
-  // Called with mu HELD (before Infer() unlocks mu). Signals all waiters.
-  virtual void NotifyAll() = 0;
-};
-
-// MutexWaker: uses absl::Mutex::LockWhen. Good when #threads ≤ hw_concurrency
-// (absl spins rather than sleeping, ~0.6 µs/thread wakeup overhead).
-class MutexWaker : public Waker {
- public:
-  void Wait(std::atomic<bool>& res_ready, absl::Mutex& mu) override {
-    mu.LockWhen(absl::Condition(ResReadyTrue, &res_ready));
-    mu.Unlock();
-  }
-  // No-op: absl wakes LockWhen waiters when mu is unlocked with res_ready set.
-  void NotifyAll() override {}
-};
-
-// GenCounterWaker: uses an atomic generation counter + notify_all. Good when
-// #threads >> hw_concurrency (one FUTEX_WAKE unblocks all threads at once).
-class GenCounterWaker : public Waker {
- public:
-  void Wait(std::atomic<bool>& res_ready, absl::Mutex& /*mu*/) override {
-    uint64_t gen = gen_.load(std::memory_order_acquire);
-    while (!res_ready.load(std::memory_order_acquire)) {
-      gen_.wait(gen);
-      gen = gen_.load(std::memory_order_acquire);
-    }
-  }
-  void NotifyAll() override {
-    gen_.fetch_add(1, std::memory_order_release);
-    gen_.notify_all();
-  }
-
- private:
-  std::atomic<uint64_t> gen_{0};
-};
 
 /*
  * Bridge between `Board` and other game objects to NN evaluation.
@@ -163,12 +113,16 @@ class NNInterface final {
               WakeStrategy wake_strategy = WakeStrategy::kGenCounter);
   // Round-free search (SignalKind::kRoundFree). `engine` has batch size
   // `engine_batch`, at most `num_threads`. With `timeout` > 0 (us), once a row
-  // is queued the engine waits up to `timeout` for the queue to reach
-  // min(engine_batch, registered threads) rows; with 0 it runs at once.
+  // is queued the engine waits up to `timeout` for a full batch, or for every
+  // registered thread without a row on the GPU to queue one; with 0 it runs
+  // at once.
+  // `pipelined`: queue the next batch on the engine while the previous one is
+  // still running (needs engine->SupportsPipelining(), and more threads than
+  // `engine_batch` to fill it).
   NNInterface(int num_threads, size_t cache_size,
               std::unique_ptr<Engine> engine, int engine_batch,
               WakeStrategy wake_strategy = WakeStrategy::kGenCounter,
-              int64_t timeout = 0);
+              int64_t timeout = 0, bool pipelined = false);
   ~NNInterface();
 
   // Disable Copy
@@ -187,193 +141,57 @@ class NNInterface final {
   // Blocks until result is ready.
   NNInferResult LoadAndGetInference(int thread_id, const game::Game& game,
                                     game::Color color_to_move,
-                                    core::Probability& probability)
-      ABSL_LOCKS_EXCLUDED(mu_);
+                                    core::Probability& probability);
 
   // Just get ownership.
   std::array<float, constants::kNumBoardLocs> LoadAndGetOwnership(
-      int thread_id, const game::Game& game, game::Color color_to_move)
-      ABSL_LOCKS_EXCLUDED(mu_);
+      int thread_id, const game::Game& game, game::Color color_to_move);
 
-  void RegisterThread(int thread_id) ABSL_LOCKS_EXCLUDED(mu_);
-  void UnregisterThread(int thread_id) ABSL_LOCKS_EXCLUDED(mu_);
+  void RegisterThread(int thread_id);
+  void UnregisterThread(int thread_id);
 
   // async API
   void LoadEntry(int thread_id, int offset, const game::Game& game,
-                 game::Color color_to_move, core::Probability& probability)
-      ABSL_LOCKS_EXCLUDED(mu_);
+                 game::Color color_to_move, core::Probability& probability);
   NNInferResult FetchEntry(int thread_id, int offset, const game::Game& game,
-                           game::Color color_to_move) ABSL_LOCKS_EXCLUDED(mu_);
-  inline void SignalReadyForInference() {
-    {
-      absl::MutexLock l(&mu_);
-      ++num_signaled_search_tasks_;
-    }
-    if (num_threads_ == 1) {
-      Infer();  // No infer_thread_ exists; run synchronously.
-    }
-  }
-  inline void UnregisterSearchTask() {
-    absl::MutexLock l(&mu_);
-    ++num_exited_search_tasks_;
-  }
+                           game::Color color_to_move);
+  void SignalReadyForInference() { batcher_->SignalReadyForInference(); }
+  void UnregisterSearchTask() { batcher_->UnregisterSearchTask(); }
 
  private:
   static constexpr int64_t kTimeoutUs = 400;
-  struct ThreadInfo {
-    bool registered = true;  // If this thread is registered.
-    bool loaded_for_inference =
-        false;  // If this thread has loaded its data for inference.
-    std::atomic<bool> res_ready{false};  // Whether inference result is ready.
-    bool res_cached = false;  // Whether the cache key is cached. Also toggles
-                              // whether to cache the NN inference result.
-    // Owner thread only: LoadEntry found its key in the cache and holds the
-    // result in held_hits_ for the matching FetchEntry (a shared cache may
-    // evict the entry in between).
-    bool hit_held = false;
-    // kRoundFree: copy this row's ownership out after inference.
-    bool wants_ownership = false;
 
-    ThreadInfo() = default;
-    ThreadInfo(const ThreadInfo&) = delete;
-    ThreadInfo& operator=(const ThreadInfo&) = delete;
+  // Per-thread front-end state. Owner thread only.
+  struct ThreadState {
+    game::Symmetry sym = game::Symmetry::kIdentity;
+    // LoadEntry found its key in the cache and holds the result for the
+    // matching FetchEntry (a shared cache may evict the entry in between).
+    bool hit_held = false;
+    NNInferResult held_hit;
   };
 
-  void LoadBatch(int thread_id, const game::Game& game,
-                 game::Color color_to_move, game::Symmetry sym);
-  inline NNInferResult GetBatch(int thread_id, game::Symmetry sym)
-      ABSL_LOCKS_EXCLUDED(mu_) {
-    NNInferResult infer_result;
-    if (signal_kind_ == SignalKind::kRoundFree) {
-      infer_result = rf_results_[thread_id];
-    } else {
-      engine_->GetBatch(thread_id, infer_result);
-    }
+  NNInterface(int num_threads, std::unique_ptr<NNCache> cache,
+              std::unique_ptr<Batcher> batcher, SignalKind signal_kind);
 
-    // Clear res_ready without the lock. Safe because:
-    // - engine_->GetBatch() completes before this store (release ordering).
-    // - Infer() checks res_ready with acquire ordering before RunInference().
-    // - So if infer sees false, GetBatch has already consumed the engine
-    // buffer.
-    thread_info_[thread_id].res_ready.store(false, std::memory_order_release);
-
-    // Unapply symmetry.
-    std::array<float, constants::kNumBoardLocs> grid_logits_sym;
-    std::array<float, constants::kNumBoardLocs> grid_probs_sym;
-    std::array<float, constants::kNumBoardLocs> grid_probs_opt_sym;
-    std::copy(infer_result.move_logits.begin(),
-              infer_result.move_logits.begin() + constants::kNumBoardLocs,
-              grid_logits_sym.begin());
-    std::copy(infer_result.move_probs.begin(),
-              infer_result.move_probs.begin() + constants::kNumBoardLocs,
-              grid_probs_sym.begin());
-    std::copy(infer_result.opt_move_probs.begin(),
-              infer_result.opt_move_probs.begin() + constants::kNumBoardLocs,
-              grid_probs_opt_sym.begin());
-    std::array<float, constants::kNumBoardLocs> grid_logits =
-        ApplyInverse(sym, grid_logits_sym, BOARD_LEN);
-    std::array<float, constants::kNumBoardLocs> grid_probs =
-        ApplyInverse(sym, grid_probs_sym, BOARD_LEN);
-    std::array<float, constants::kNumBoardLocs> grid_probs_opt =
-        ApplyInverse(sym, grid_probs_opt_sym, BOARD_LEN);
-    std::copy(grid_logits.begin(), grid_logits.end(),
-              infer_result.move_logits.begin());
-    std::copy(grid_probs.begin(), grid_probs.end(),
-              infer_result.move_probs.begin());
-    std::copy(grid_probs_opt.begin(), grid_probs_opt.end(),
-              infer_result.opt_move_probs.begin());
-
-    return infer_result;
-  }
-
-  // Called by worker.
-  inline void SignalLoadedAndBlockUntilReady(int thread_id)
-      ABSL_LOCKS_EXCLUDED(mu_) {
-    if (num_threads_ == 1) {
-      engine_->RunInference(1);
-      return;
-    }
-    ThreadInfo& thread_info = thread_info_[thread_id];
-    {
-      absl::MutexLock l(&mu_);
-      thread_info.loaded_for_inference = true;
-      thread_info.res_ready.store(false, std::memory_order_relaxed);
-      thread_info.res_cached = false;
-      if (signal_kind_ == SignalKind::kRoundFree)
-        rf_queue_.push_back(thread_id);
-    }
-    // mu_ released before calling waker — same convention for both strategies.
-    waker_->Wait(thread_info.res_ready, mu_);
-  }
-
-  inline void BlockUntilReady(int thread_id) ABSL_LOCKS_EXCLUDED(mu_) {
-    waker_->Wait(thread_info_[thread_id].res_ready, mu_);
-  }
-
+  GoFeatures MakeFeatures(const game::Game& game, game::Color color_to_move,
+                          game::Symmetry sym) const;
+  // Reads `thread_id`'s result from the batcher and undoes `sym`.
+  NNInferResult GetResult(int thread_id, game::Symmetry sym);
   NNKey MakeKey(const game::Game& game, game::Color color_to_move) const;
 
-  // Inference Loop.
-  void InferLoop();
-  void Infer() ABSL_LOCKS_EXCLUDED(mu_);
-  bool ShouldInfer() const;
-
-  // Round-free inference loop: one batch per call.
-  void InferRoundFreeLoop();
-  void InferRoundFree() ABSL_LOCKS_EXCLUDED(mu_);
-  static bool RoundFreeReady(NNInterface* self);
-  static bool RoundFreeFull(NNInterface* self);
-
   std::string id_;
-  int num_registered_threads_ ABSL_GUARDED_BY(mu_);
   const int num_threads_;
   const SignalKind signal_kind_;
   int num_cache_last_moves_ = constants::kNumLastMoves;
   bool cache_key_ko_ = false;
 
-  // Synchronization
-  absl::Mutex mu_;
-  absl::InlinedVector<ThreadInfo, constants::kMaxNumThreads> thread_info_;
-
-  // Inference thread. Runs inference until told to stop.
-  std::thread infer_thread_;
-  std::atomic<bool> running_;
-
   // Per-thread LRU caches, or one shared cache in round-free mode.
   std::unique_ptr<NNCache> cache_;
-  // Per-thread cache hits held between LoadEntry and FetchEntry.
-  std::vector<NNInferResult> held_hits_;
-  const int64_t timeout_;
+  std::vector<ThreadState> thread_state_;
+  std::unique_ptr<Batcher> batcher_;
 
-  // Engine.
-  std::unique_ptr<Engine> engine_;
-
-  // Per-thread symmetries.
-  absl::InlinedVector<game::Symmetry, constants::kMaxNumThreads> symmetries_;
-
-  // Explicit signalling.
-  const int num_shared_search_tasks_;
-  int num_signaled_search_tasks_ = 0;
-  int num_exited_search_tasks_ = 0;
-
-  // Wakeup strategy: owns the waiting/notification mechanism.
-  std::unique_ptr<Waker> waker_;
-
-  // kRoundFree only.
-  int rf_engine_batch_ = 0;
-  // Inference thread only: rows and engine runs, logged at destruction.
-  uint64_t rf_rows_ = 0;
-  uint64_t rf_batches_ = 0;
-  // Stats logged at destruction. Non-round-free: engine runs, rows actually
-  // loaded in them, and runs that fired on the timeout.
-  uint64_t infer_runs_ = 0;
-  uint64_t infer_rows_ = 0;
-  uint64_t infer_timeout_runs_ = 0;
   std::atomic<uint64_t> cache_lookups_{0};
   std::atomic<uint64_t> cache_hits_{0};
-  std::deque<int> rf_queue_ ABSL_GUARDED_BY(mu_);  // Queued thread ids.
-  std::vector<GoFeatures> rf_staged_;              // Per-thread input.
-  std::vector<NNInferResult> rf_results_;          // Per-thread output.
-  std::vector<std::array<float, constants::kNumBoardLocs>> rf_ownership_;
 };
 
 }  // namespace nn
