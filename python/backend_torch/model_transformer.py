@@ -293,6 +293,8 @@ class TransformerBottleneckBlock(nn.Module):
 
     `input_channels` and `output_dim` should be equal so the residual works.
     `embed_dim` is the per-token width inside the transformer stack.
+    `depthwise_size` > 0 adds a pre-activation depthwise residual after conv_down:
+    x = x + dw_conv(mish(dw_bn(x))).
     """
 
     def __init__(
@@ -305,10 +307,11 @@ class TransformerBottleneckBlock(nn.Module):
         num_blocks: int = 2,
         proj_conv_size: int = 1,
         rope_learnable: bool = True,
+        depthwise_size: int = 0,
     ):
         super().__init__()
         # Lazy import to avoid circular: model_layers_common imports torch.nn.
-        from backend_torch.model_layers_common import make_conv_block
+        from backend_torch.model_layers_common import make_bn, make_conv_block
 
         self.pos_len = pos_len
         self.output_dim = output_dim
@@ -319,6 +322,17 @@ class TransformerBottleneckBlock(nn.Module):
         self.conv_down = make_conv_block(
             input_channels, embed_dim, kernel_size=proj_conv_size
         )
+        self.depthwise_size = depthwise_size
+        if depthwise_size > 0:
+            self.dw_bn = make_bn(embed_dim)
+            self.dw_conv = nn.Conv2d(
+                embed_dim,
+                embed_dim,
+                depthwise_size,
+                padding=depthwise_size // 2,
+                groups=embed_dim,
+                bias=False,
+            )
         self.blocks = nn.ModuleList(
             [
                 TransformerResidualBlock(
@@ -335,6 +349,8 @@ class TransformerBottleneckBlock(nn.Module):
         del training
         res = x
         x = self.conv_down(x)
+        if self.depthwise_size > 0:
+            x = x + self.dw_conv(F.mish(self.dw_bn(x)))
         for block in self.blocks:
             x = block(x)
         x = self.conv_up(x)

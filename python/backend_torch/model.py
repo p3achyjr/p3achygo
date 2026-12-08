@@ -345,6 +345,7 @@ def _build_trunk_from_generic_arch(
                     n_inner,
                     proj_conv_size=ks,
                     rope_learnable=rl,
+                    depthwise_size=cfg.get("depthwise_size", 0),
                 )
             )
             trunk_ch = out_dim
