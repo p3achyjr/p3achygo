@@ -350,7 +350,11 @@ void RoundFreeBatcher::Step() {
   Wake(batch);
 }
 
-bool RoundFreeBatcher::HasRows() const { return !running() || !queue_.empty(); }
+// Something to do: rows to gather, or a batch in flight to finish (whose
+// threads cannot queue until it does, so waiting for rows could deadlock).
+bool RoundFreeBatcher::CanGather() const {
+  return !running() || !queue_.empty() || num_in_flight_ > 0;
+}
 
 // A full batch, or every thread that can queue a row has: threads with a row
 // in flight are waiting on it, and every other registered thread is queued.
@@ -361,17 +365,16 @@ bool RoundFreeBatcher::BatchFull() const {
 }
 
 RoundFreeBatcher::Batch RoundFreeBatcher::Gather(int num_in_flight) {
-  if (num_in_flight > 0) {
-    mu_.Lock();  // The in-flight batch finishes even if nothing is queued.
-  } else {
-    mu_.LockWhen(absl::Condition(this, &RoundFreeBatcher::HasRows));
-  }
+  mu_.Lock();
   num_in_flight_ = num_in_flight;
+  mu_.Await(absl::Condition(this, &RoundFreeBatcher::CanGather));
   if (timeout_ > 0 && !BatchFull()) {
     timeout_runs_ += !mu_.AwaitWithTimeout(
         absl::Condition(this, &RoundFreeBatcher::BatchFull),
         absl::Microseconds(timeout_));
   }
+  // Once stopped, nothing new is launched: queued rows are left (their
+  // threads have exited by then) and only the in-flight batch finishes.
   Batch batch;
   if (running()) {
     while (!queue_.empty() && static_cast<int>(batch.size()) < engine_batch_) {
@@ -434,25 +437,37 @@ PipelinedBatcher::~PipelinedBatcher() {
 // copy are queued on the engine's stream. All engine work is on one stream,
 // so it runs in the order queued here.
 void PipelinedBatcher::Step() {
-  const bool in_flight = !in_flight_.empty();
   // Gather the next batch while the in-flight one runs.
   Batch next = Gather(static_cast<int>(in_flight_.size()));
-  if (!next.empty()) {
+  if (next.empty()) {
+    // Stopping, or nothing queued within the timeout.
+    FinishInFlight();
+    return;
+  }
+  if (!in_flight_.empty()) {
     // The host input buffer is free once the in-flight batch's input copy is
-    // done; then queue the next batch's input copy and compute behind it.
-    if (in_flight) engine_->WaitInputsConsumed();
+    // done; queue the next batch's input copy and compute behind it, then
+    // finish the in-flight batch while the next one runs.
+    engine_->WaitInputsConsumed();
     LoadRows(next);
     engine_->LaunchInference(static_cast<int>(next.size()));
-    overlapped_launches_ += in_flight;
+    ++overlapped_launches_;
+    FinishInFlight();
+  } else {
+    LoadRows(next);
+    engine_->LaunchInference(static_cast<int>(next.size()));
   }
-  if (in_flight) {
-    engine_->WaitOutputs();
-    CopyOut(in_flight_);
-    Wake(in_flight_);
-  }
-  // Only now, with the host output buffer read, queue the next output copy.
-  if (!next.empty()) engine_->LaunchOutputCopy();
+  // The host output buffer has been read: queue the next output copy.
+  engine_->LaunchOutputCopy();
   in_flight_ = std::move(next);
+}
+
+void PipelinedBatcher::FinishInFlight() {
+  if (in_flight_.empty()) return;
+  engine_->WaitOutputs();
+  CopyOut(in_flight_);
+  Wake(in_flight_);
+  in_flight_.clear();
 }
 
 }  // namespace nn

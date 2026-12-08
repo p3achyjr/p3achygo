@@ -242,7 +242,7 @@ class RoundFreeBatcher : public Batcher {
 
  private:
   void InferLoop() final;
-  bool HasRows() const ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
+  bool CanGather() const ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
   bool BatchFull() const ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
 };
 
@@ -259,6 +259,9 @@ class PipelinedBatcher final : public RoundFreeBatcher {
  private:
   void Step() override;
   bool HasInFlight() const override { return !in_flight_.empty(); }
+  // Waits for the in-flight batch, copies its results out and wakes its
+  // threads. No-op if nothing is in flight.
+  void FinishInFlight();
 
   Batch in_flight_;  // Inference thread only.
   uint64_t overlapped_launches_ = 0;
