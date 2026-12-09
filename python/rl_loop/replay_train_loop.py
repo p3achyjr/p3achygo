@@ -288,6 +288,16 @@ def _train_loop(golden_dir: Path, builder_proc=None):
             f"batch_num {batch_num}, LR {lr_schedule.info()}, "
             f"SWA snapshots at {ss_manager.ss_steps}"
         )
+        inner = getattr(optimizer, "inner_optimizer", optimizer)
+        logging.info(
+            f"Optimizer {type(inner).__name__}: "
+            f"aurora={getattr(inner, 'aurora', None)}, "
+            f"wd={getattr(inner, 'weight_decay', None)}, "
+            f"adam_wd={getattr(inner, 'adam_weight_decay', None)}, "
+            f"adam_lr_ratio={getattr(inner, 'adam_lr_ratio', None)}, "
+            f"momentum={getattr(inner, 'momentum', None)}, "
+            f"wd_lr_exponent={getattr(inner, 'wd_lr_exponent', None)}"
+        )
         if FLAGS.batch_renorm:
             from backend_torch.model_layers_common import set_brn_step
 
