@@ -23,7 +23,8 @@ from backend_torch.model_layers_common import (
     make_conv,
     make_conv_block,
     make_dense,
-    mish,
+    ACTIVATIONS,
+    act,
 )
 from backend_torch.model_transformer import TransformerResidualBlock
 from model_config import BTL_PROJ_CONV_SIZE_DEFAULT, with_btl_proj_conv_size
@@ -37,9 +38,20 @@ class GlobalPool(nn.Module):
     """Concatenate spatial mean and max → shape (N, 2C)."""
 
     def forward(self, x: torch.Tensor, keepdims: bool = False) -> torch.Tensor:
-        mean = x.mean(dim=(2, 3), keepdim=keepdims)
-        mx = x.amax(dim=(2, 3), keepdim=keepdims)
-        return torch.cat([mean, mx], dim=1)
+        # Take the max with `max(dim=)`, not `amax`. `max(dim=)` saves the
+        # argmax index and sends the gradient to that one element. `amax`'s
+        # backward instead rebuilds the mask `x == result` and divides the
+        # gradient by the mask's count. If no element of the `x` seen in
+        # backward equals the saved `result` exactly (e.g. one of them was
+        # recomputed at a different precision), the count is 0 and the
+        # gradient is inf * 0 = NaN. Under torch.compile (Inductor) + fp16
+        # autocast, `amax` here gave NaN grads to every parameter upstream of
+        # the pool. Both reductions run in fp32.
+        mean = x.mean(dim=(2, 3), keepdim=keepdims, dtype=torch.float32)
+        mx = x.flatten(2).float().max(dim=2).values
+        if keepdims:
+            mx = mx[..., None, None]
+        return torch.cat([mean, mx], dim=1).to(x.dtype)
 
 
 class GlobalPoolBias(nn.Module):
@@ -59,7 +71,7 @@ class GlobalPoolBias(nn.Module):
     def forward(
         self, x: torch.Tensor, g: torch.Tensor
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        g = mish(self.bn(g))  # BN + activation on g
+        g = act(self.bn(g), self)  # BN + activation on g
         g_pooled = self.pool(g)  # (N, 2C)
         bias = self.dense(g_pooled)  # (N, C)
         # `bias[..., None, None]` is two static `Unsqueeze` ops in ONNX —
@@ -173,13 +185,13 @@ class NbtResidualBlock(nn.Module):
     def forward(self, x: torch.Tensor, training: bool = False) -> torch.Tensor:
         residual = x
         # pre-act reduce
-        h = mish(self.reduce_bn(x))
+        h = act(self.reduce_bn(x), self)
         h = self.reduce_conv(h)
         # inner blocks
         h = self.res0(h, training)
         h = self.res1(h, training)
         # pre-act expand
-        h = mish(self.expand_bn(h))
+        h = act(self.expand_bn(h), self)
         h = self.expand_conv(h)
         return h + residual
 
@@ -221,12 +233,12 @@ class NestedAttnBottleneckBlock(nn.Module):
 
     def forward(self, x: torch.Tensor, training: bool = False) -> torch.Tensor:
         residual = x
-        h = self.reduce_conv(mish(self.reduce_bn(x)))
+        h = self.reduce_conv(act(self.reduce_bn(x), self))
         h = self.res0(h, training)
         h = self.tfmr0(h)
         h = self.tfmr1(h)
         h = self.res1(h, training)
-        h = self.expand_conv(mish(self.expand_bn(h)))
+        h = self.expand_conv(act(self.expand_bn(h), self))
         return h + residual
 
 
@@ -257,7 +269,7 @@ class BroadcastResidualBlock(nn.Module):
         residual = x
         h = self.conv_first(x)  # BN → mish → conv
         # broadcast mix: mish + spatial dense (no BN — matches BroadcastPreAct)
-        h = mish(h)
+        h = act(h, self)
         # Use -1 for batch and the cached static C/H/W to keep the exported
         # Reshape ops constant-shape (no Shape→Gather→Concat dynamic arithmetic).
         h = self.dense_mix(h.view(-1, self._channels, self._spatial)).view(
@@ -345,6 +357,7 @@ def _build_trunk_from_generic_arch(
                     n_inner,
                     proj_conv_size=ks,
                     rope_learnable=rl,
+                    depthwise_size=cfg.get("depthwise_size", 0),
                 )
             )
             trunk_ch = out_dim
@@ -388,7 +401,7 @@ class PolicyHead(nn.Module):
     Architecture:
       p = conv_p(x), g = conv_g(x)
       (p, g_pooled) = gpool(p, g)   [BN(g)→mish→pool→dense→bias on p]
-      p = mish(p)
+      p = act(p)
       board = conv(48→2, 1×1)(p)    [ch0=main, ch1=aux]
       pass  = dense(96→2)(g_pooled) - 3
       soft  = conv(48→1)(p) ++ dense(96→1)(g_pooled) - 3
@@ -419,7 +432,7 @@ class PolicyHead(nn.Module):
         p = self.conv_p(x)
         g = self.conv_g(x)
         p, g_pooled = self.gpool(p, g)  # g_pooled: (N, 2*head_ch)
-        p = mish(p)  # activate after bias addition
+        p = act(p, self)  # activate after bias addition
 
         # main + aux policy
         board = self.output_moves(p)  # (N,2,H,W)
@@ -453,14 +466,14 @@ class ValueHead(nn.Module):
     Architecture:
       v   = conv(in→C, 1×1)(x)
       g   = GlobalPool(v)                      # (N, 2C)
-      emb = mish(dense(2C→c_val)(g))
+      emb = act(dense(2C→c_val)(g))
       game_outcome = dense(c_val→14)(emb)       # outcome[0:2], q×3, q_err×3, q_sc×3, q_sc_err×3
       mcts_logits  = dense(c_val→51)(emb)
       own = tanh(conv(C→1, 1×1)(v))             # (N,H,W)
-      gamma = dense(c_val→1)(mish(dense(97→c_val)(cat(g, 0))))  where 97 = 2C+1
+      gamma = dense(c_val→1)(act(dense(97→c_val)(cat(g, 0))))  where 97 = 2C+1
       score_logits:
           v_scores = cat(g.expand(N,800,2C), scores.expand(N,800,1))  # (N,800,2C+1)
-          score_logits = dense(c_val→1)(mish(dense(97→c_val)(v_scores)))  # (N,800)
+          score_logits = dense(c_val→1)(act(dense(97→c_val)(v_scores)))  # (N,800)
           score_logits = clamp(softplus(gamma), max=10) * score_logits
     """
 
@@ -507,7 +520,7 @@ class ValueHead(nn.Module):
         g = self.pool(v)  # (N, 2C)
 
         # Game outcome / Q values
-        emb = mish(self.outcome_q_embed(g))  # (N, c_val)
+        emb = act(self.outcome_q_embed(g), self)  # (N, c_val)
         go = self.outcome_q_output(emb)  # (N, 14)
         outcome_logits = go[:, 0:2]
         outcome_probs = F.softmax(outcome_logits, dim=-1)
@@ -536,7 +549,7 @@ class ValueHead(nn.Module):
         # Pad op vs the cat-with-zeros pattern which needs an explicit
         # zero-tensor of dynamic batch shape.
         gamma_in = F.pad(g, (0, 1))  # (N, 2C+1)
-        gamma = self.gamma_output(mish(self.score_pre(gamma_in)))  # (N, 1)
+        gamma = self.gamma_output(act(self.score_pre(gamma_in), self))  # (N, 1)
 
         # Score distribution — per-bin MLP over 800 bins.
         if scores is None:
@@ -551,7 +564,7 @@ class ValueHead(nn.Module):
             g.size(0), -1, -1
         )  # (N, 800, 1)
         v_scores = torch.cat([g_exp, s_exp], dim=-1)  # (N, 800, 2C+1)
-        score_logits = self.score_output(mish(self.score_pre(v_scores))).squeeze(
+        score_logits = self.score_output(act(self.score_pre(v_scores), self)).squeeze(
             -1
         )  # (N, 800)
         score_logits = torch.clamp(F.softplus(gamma), max=10) * score_logits
@@ -620,6 +633,11 @@ class P3achyGoModel(nn.Module):
         # Record the projection kernel explicitly so saved checkpoints don't
         # depend on the default.
         generic_arch = with_btl_proj_conv_size(generic_arch, BTL_PROJ_CONV_SIZE_DEFAULT)
+        activation = (generic_arch or {}).get("activation", "mish")
+        if activation not in ACTIVATIONS:
+            raise ValueError(
+                f"Unknown activation {activation!r}; expected one of {ACTIVATIONS}"
+            )
         self._config = dict(
             board_len=board_len,
             num_input_planes=num_input_planes,
@@ -680,6 +698,9 @@ class P3achyGoModel(nn.Module):
         self.value_head = ValueHead(
             num_channels, num_value_head_channels, c_val, board_len
         )
+        # Every submodule reads its activation from this flag (see `act`).
+        for m in self.modules():
+            m._act_silu = activation == "silu"
 
     # ------------------------------------------------------------------
     # keras-compatible interface helpers
