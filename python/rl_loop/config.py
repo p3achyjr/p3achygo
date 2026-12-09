@@ -71,6 +71,11 @@ class RunConfig(object):
     lr_warmup: bool = False
     # Policy-surprise frequency weighting in the recorder: "legacy" | "banded".
     surprise_weighting: str = "legacy"
+    # Self-play NN batching. 0: round-based, one engine row per thread
+    # (num_threads = engine batch). N > 0: pipelined round-free batching with
+    # 2N threads queueing into the static engine of batch N (selfplay
+    # --nn_batch_size). N must equal the engine batch, SELFPLAY_BATCH_SIZE.
+    nn_batch_size: int = 0
 
 
 def parse(run_id: str) -> RunConfig:
@@ -137,6 +142,7 @@ def parse(run_id: str) -> RunConfig:
         sgfpos_path = obj.get("sgfpos_path", "")
         lr_warmup = obj.get("lr_warmup", False)
         surprise_weighting = obj.get("surprise_weighting", "legacy")
+        nn_batch_size = obj.get("nn_batch_size", 0)
 
         return RunConfig(
             from_existing_run,
@@ -188,4 +194,5 @@ def parse(run_id: str) -> RunConfig:
             sgfpos_path=sgfpos_path,
             lr_warmup=lr_warmup,
             surprise_weighting=surprise_weighting,
+            nn_batch_size=nn_batch_size,
         )

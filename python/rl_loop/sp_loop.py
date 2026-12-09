@@ -77,6 +77,13 @@ def loop(
     sgfs = set(local_sgf_dir.glob(SGF_GLOB))
 
     config = rl_loop.config.parse(run_id)
+    if config.nn_batch_size > 0:
+        # Pipelined batching: twice as many threads as engine rows, so one
+        # batch fills while the other runs.
+        assert (
+            config.nn_batch_size == num_threads
+        ), f"nn_batch_size {config.nn_batch_size} must equal the engine batch {num_threads}"
+        num_threads = 2 * config.nn_batch_size
 
     # wait for first model.
     # !! We do not do TRT conversion here. This assumes that all GPUs in the cluster
@@ -174,6 +181,7 @@ def loop(
             + f" --bias_cache_alpha={config.bias_cache_alpha}"
             + f" --nonroot_var_scale_prior_visits={config.nonroot_var_scale_prior_visits}"
             + f" --nn_timeout_us={config.nn_timeout_us}"
+            + f" --nn_batch_size={config.nn_batch_size}"
             + f" --surprise_weighting={config.surprise_weighting}"
             + (f" --sel_mult_calibration_file={calib_file}" if calib_file else "")
             + (
