@@ -38,9 +38,20 @@ class GlobalPool(nn.Module):
     """Concatenate spatial mean and max → shape (N, 2C)."""
 
     def forward(self, x: torch.Tensor, keepdims: bool = False) -> torch.Tensor:
-        mean = x.mean(dim=(2, 3), keepdim=keepdims)
-        mx = x.amax(dim=(2, 3), keepdim=keepdims)
-        return torch.cat([mean, mx], dim=1)
+        # Take the max with `max(dim=)`, not `amax`. `max(dim=)` saves the
+        # argmax index and sends the gradient to that one element. `amax`'s
+        # backward instead rebuilds the mask `x == result` and divides the
+        # gradient by the mask's count. If no element of the `x` seen in
+        # backward equals the saved `result` exactly (e.g. one of them was
+        # recomputed at a different precision), the count is 0 and the
+        # gradient is inf * 0 = NaN. Under torch.compile (Inductor) + fp16
+        # autocast, `amax` here gave NaN grads to every parameter upstream of
+        # the pool. Both reductions run in fp32.
+        mean = x.mean(dim=(2, 3), keepdim=keepdims, dtype=torch.float32)
+        mx = x.flatten(2).float().max(dim=2).values
+        if keepdims:
+            mx = mx[..., None, None]
+        return torch.cat([mean, mx], dim=1).to(x.dtype)
 
 
 class GlobalPoolBias(nn.Module):
