@@ -167,6 +167,26 @@ def test_post_transformer_scope():
     assert [
         n for n, m in lm.blocks.named_modules() if getattr(m, "zclip", 0.0) > 0
     ] == ["1.conv_up.bn"]
+    # Extra BNs get their own threshold, and a reload from the saved config keeps them.
+    extra = dict(cfg)
+    extra.update(
+        trunk_bn_zclip_extra=["0.reduce_bn", "1.conv_down.bn"],
+        trunk_bn_zclip_extra_c=20.0,
+    )
+    em = _model_from_config(extra)
+    got = {
+        n: m.zclip for n, m in em.blocks.named_modules() if getattr(m, "zclip", 0.0) > 0
+    }
+    assert got == {
+        "1.conv_up.bn": 10.0,
+        "2.res1.layers.0.bn": 10.0,
+        "0.reduce_bn": 20.0,
+        "1.conv_down.bn": 20.0,
+    }
+    rm = _model_from_config(dict(em._config))
+    assert {
+        n: m.zclip for n, m in rm.blocks.named_modules() if getattr(m, "zclip", 0.0) > 0
+    } == got
 
 
 if __name__ == "__main__":

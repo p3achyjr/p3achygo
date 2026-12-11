@@ -300,6 +300,9 @@ def _model_from_config(config: Dict) -> P3achyGoModel:
     trunk_bn_zclip_scope = c.pop("trunk_bn_zclip_scope", None) or "all"
     # 2026-12-05/06 screen checkpoints: clip only BNs whose name contains this.
     trunk_bn_zclip_match = c.pop("trunk_bn_zclip_match", None)
+    # 2026-12-11: extra soft-clipped trunk BNs, by name under model.blocks (nbtres late-block outlier).
+    trunk_bn_zclip_extra = c.pop("trunk_bn_zclip_extra", None)
+    trunk_bn_zclip_extra_c = c.pop("trunk_bn_zclip_extra_c", None)
     model = P3achyGoModel(**c)
     if trunk_bn_zclip:
         # Soft clip on trunk BN outputs (replay_train_loop --trunk_bn_zclip): part
@@ -318,6 +321,15 @@ def _model_from_config(config: Dict) -> P3achyGoModel:
             only = zclip_bns(model, trunk_bn_zclip_scope)
             model._config["trunk_bn_zclip_scope"] = trunk_bn_zclip_scope
         set_bn_zclip(model.blocks, float(trunk_bn_zclip), only)
+        if trunk_bn_zclip_extra:
+            # Extra BNs get their own threshold (default: the main one).
+            named = dict(model.blocks.named_modules())
+            extra_c = float(trunk_bn_zclip_extra_c or trunk_bn_zclip)
+            set_bn_zclip(
+                model.blocks, extra_c, [named[n] for n in trunk_bn_zclip_extra]
+            )
+            model._config["trunk_bn_zclip_extra"] = list(trunk_bn_zclip_extra)
+            model._config["trunk_bn_zclip_extra_c"] = extra_c
         model._config["trunk_bn_zclip"] = float(trunk_bn_zclip)
     if trunk_bn_eps is not None:
         # Trunk BN eps saved by train_one_gen --trunk_bn_eps (gammas already
