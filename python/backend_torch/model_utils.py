@@ -95,13 +95,57 @@ def new_model(
     backend's signature but is unused (torch `nn.Module` has no name slot).
     """
     del name
-    return _model_from_config(
-        config.to_torch_kwargs(
-            board_len=board_len,
-            num_input_planes=num_input_planes,
-            num_input_features=num_input_features,
-        )
+    kw = config.to_torch_kwargs(
+        board_len=board_len,
+        num_input_planes=num_input_planes,
+        num_input_features=num_input_features,
     )
+    # Trunk BN options may be set in the run config's model_config, with the same
+    # keys a checkpoint config stores, except that trunk_bn_zclip_extra entries
+    # are name suffixes here (e.g. "conv_down.bn"). They are resolved to full BN
+    # names under model.blocks and saved that way, so every load re-applies them.
+    arch = dict(kw.get("generic_arch") or {})
+    bn_opts = {k: arch.pop(k) for k in TRUNK_BN_KEYS if k in arch}
+    if not bn_opts:
+        return _model_from_config(kw)
+    kw["generic_arch"] = arch
+    extra = bn_opts.pop("trunk_bn_zclip_extra", None)
+    extra_c = bn_opts.pop("trunk_bn_zclip_extra_c", None)
+    model = _model_from_config({**kw, **bn_opts})
+    if extra:
+        assert bn_opts.get(
+            "trunk_bn_zclip"
+        ), "trunk_bn_zclip_extra needs trunk_bn_zclip"
+        names = [
+            n
+            for n, m in model.blocks.named_modules()
+            if isinstance(m, torch.nn.BatchNorm2d)
+            and any(n == x or n.endswith("." + x) for x in extra)
+        ]
+        assert names, f"trunk_bn_zclip_extra {extra} matches no trunk BN"
+        _apply_zclip_extra(model, names, float(extra_c or bn_opts["trunk_bn_zclip"]))
+    return model
+
+
+# Model-config keys for trunk BN options (soft clip, eps); see `new_model`.
+TRUNK_BN_KEYS = (
+    "trunk_bn_eps",
+    "trunk_bn_zclip",
+    "trunk_bn_zclip_scope",
+    "trunk_bn_zclip_extra",
+    "trunk_bn_zclip_extra_c",
+)
+
+
+def _apply_zclip_extra(model, names, c: float) -> None:
+    """Soft clip the trunk BNs with these full names (under model.blocks) at c,
+    and record them in the model config."""
+    from backend_torch.model_layers_common import set_bn_zclip
+
+    named = dict(model.blocks.named_modules())
+    set_bn_zclip(model.blocks, c, [named[n] for n in names])
+    model._config["trunk_bn_zclip_extra"] = list(names)
+    model._config["trunk_bn_zclip_extra_c"] = c
 
 
 # ---------------------------------------------------------------------------
@@ -323,13 +367,11 @@ def _model_from_config(config: Dict) -> P3achyGoModel:
         set_bn_zclip(model.blocks, float(trunk_bn_zclip), only)
         if trunk_bn_zclip_extra:
             # Extra BNs get their own threshold (default: the main one).
-            named = dict(model.blocks.named_modules())
-            extra_c = float(trunk_bn_zclip_extra_c or trunk_bn_zclip)
-            set_bn_zclip(
-                model.blocks, extra_c, [named[n] for n in trunk_bn_zclip_extra]
+            _apply_zclip_extra(
+                model,
+                trunk_bn_zclip_extra,
+                float(trunk_bn_zclip_extra_c or trunk_bn_zclip),
             )
-            model._config["trunk_bn_zclip_extra"] = list(trunk_bn_zclip_extra)
-            model._config["trunk_bn_zclip_extra_c"] = extra_c
         model._config["trunk_bn_zclip"] = float(trunk_bn_zclip)
     if trunk_bn_eps is not None:
         # Trunk BN eps saved by train_one_gen --trunk_bn_eps (gammas already

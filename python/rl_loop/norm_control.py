@@ -98,7 +98,16 @@ def trunk_bns(model) -> list:
 
 def apply_at_creation(model) -> None:
     """Apply --trunk_bn_eps / --trunk_bn_zclip to a newly created model and record
-    them in its config (every later load re-applies them)."""
+    them in its config (every later load re-applies them). The run config's
+    model_config can set the same options (backend_torch.model_utils.new_model);
+    a flag and the model_config must not both set one."""
+    for flag, key in (
+        ("trunk_bn_eps", "trunk_bn_eps"),
+        ("trunk_bn_zclip", "trunk_bn_zclip"),
+    ):
+        assert not (
+            getattr(FLAGS, flag) > 0 and model._config.get(key)
+        ), f"--{flag} and model_config {key} both set; use one"
     if FLAGS.trunk_bn_eps > 0:
         bns = trunk_bns(model)
         for m in bns:
