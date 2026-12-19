@@ -60,6 +60,12 @@ flags.DEFINE_bool(
     False,
     "If true, skip eval and automatically promote every newly trained model as the new golden.",
 )
+flags.DEFINE_string(
+    "train_flags",
+    "",
+    "Extra flags appended to every train_one_gen command (e.g. norm-control "
+    "flags: '--batch_renorm --adaptive_wd').",
+)
 
 
 @dataclass
@@ -197,6 +203,7 @@ def loop(
                 + f" --batch_num_path={batch_num_path}"
                 + f" --save_trt={save_trt}"
                 + f" --trt_convert_path={build_trt_engine_path}"
+                + (f" {FLAGS.train_flags}" if FLAGS.train_flags else "")
             )
             train_env = os.environ.copy()
             if train_gpu_id is not None:

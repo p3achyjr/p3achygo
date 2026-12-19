@@ -634,6 +634,10 @@ class P3achyGoModel(nn.Module):
         # depend on the default.
         generic_arch = with_btl_proj_conv_size(generic_arch, BTL_PROJ_CONV_SIZE_DEFAULT)
         activation = (generic_arch or {}).get("activation", "mish")
+        # "swish": the name in configs/checkpoints written before main's "silu"
+        # (the surprise A/B bootstrap v4-sab-swish).
+        if activation == "swish":
+            activation = "silu"
         if activation not in ACTIVATIONS:
             raise ValueError(
                 f"Unknown activation {activation!r}; expected one of {ACTIVATIONS}"
