@@ -19,13 +19,15 @@ order, and differs from `train_loop.py` in three ways:
 
   - LR follows a sample-keyed schedule (`lr_scale_auto2` step decay and
     the 2M-sample warmup), rescaled so the first
-    stage is --base_lr; or, with --lr_wsd_total_samples, warmup-stable-decay.
-    The config's lr_schedule / lr_warmup are not used.
+    stage is --base_lr; or, with --lr_wsd_total_samples, warmup-stable-decay;
+    or, with --lr_gen_steps, a step schedule by the golden's window-end gen
+    (times the same warmup). The config's lr_schedule / lr_warmup are not used.
   - SWA is decoupled from golden boundaries: the live weights are folded into
     the SWA every --swa_period_batches batches with momentum SWA_MOMENTUM.
-  - An SWA model (with recomputed BN statistics) and a live checkpoint are saved
-    when a manifest marks the last golden of a replay step, named by the step's
-    window-end generation.
+  - An SWA model (with recomputed BN statistics) is saved when a manifest marks
+    the last golden of a replay step, named by the step's window-end generation.
+    A live checkpoint (with optimizer) is saved at those step ends whose gen is
+    divisible by --live_ckpt_every_gens.
 """
 
 from __future__ import annotations
@@ -81,6 +83,18 @@ flags.DEFINE_string(
 )
 flags.DEFINE_float("base_lr", 1e-4, "LR of the first schedule stage.")
 flags.DEFINE_integer("swa_period_batches", 1000, "Batches between SWA updates.")
+flags.DEFINE_string(
+    "lr_gen_steps",
+    "",
+    "G1:lr1,G2:lr2,...: LR by the golden's window-end gen (lr of the first stage "
+    "with gen <= Gi), times the sample warmup. Overrides the other schedules.",
+)
+flags.DEFINE_integer(
+    "live_ckpt_every_gens",
+    5,
+    "Save models/_live/live_<gen> only at step ends whose window-end gen is "
+    "divisible by this (the SWA model is saved at every step end).",
+)
 flags.DEFINE_float(
     "lr_wsd_total_samples",
     0,
@@ -145,6 +159,15 @@ def wsd_lr(
     return base_lr * decay * _warmup(samples)
 
 
+def gen_lr(spec: str, gen: int) -> float:
+    """LR for window-end gen `gen` under --lr_gen_steps `spec` ("G1:lr1,G2:lr2,...")."""
+    for stage in spec.split(","):
+        g, lr = stage.split(":")
+        if gen <= int(g):
+            return float(lr)
+    raise ValueError(f"gen {gen} past --lr_gen_steps {spec}")
+
+
 def _warmup(samples: float) -> float:
     for bound, w in _LR_WARMUP:
         if samples < bound:
@@ -156,13 +179,18 @@ class _SampleKeyedLR:
     """LR callable for the optimizer (called with its own step counter).
     `batch_num0` is the run's batch counter when optimizer step `opt_step0` runs."""
 
-    def __init__(self, base_lr, batch_size, batch_num0, opt_step0):
+    def __init__(self, base_lr, batch_size, batch_num0, opt_step0, gen=None):
         self.base_lr, self.batch_size = base_lr, batch_size
         self.batch_num0, self.opt_step0 = batch_num0, opt_step0
+        self.gen = gen  # the golden's window-end gen (for --lr_gen_steps)
 
     def __call__(self, opt_step=None):
         step = self.opt_step0 if opt_step is None else opt_step
         batch = self.batch_num0 + (step - self.opt_step0)
+        if FLAGS.lr_gen_steps:
+            return gen_lr(FLAGS.lr_gen_steps, self.gen) * _warmup(
+                batch * self.batch_size
+            )
         if FLAGS.lr_wsd_total_samples > 0:
             return wsd_lr(
                 batch * self.batch_size,
@@ -174,6 +202,8 @@ class _SampleKeyedLR:
         return sample_lr(batch * self.batch_size, self.base_lr)
 
     def info(self) -> str:
+        if FLAGS.lr_gen_steps:
+            return f"gen steps {FLAGS.lr_gen_steps}, gen {self.gen}, now {self():.3g}"
         if FLAGS.lr_wsd_total_samples > 0:
             return (
                 f"WSD {FLAGS.lr_wsd_shape} base {self.base_lr} total "
@@ -275,6 +305,7 @@ def _train_loop(golden_dir: Path, builder_proc=None):
             config.batch_size,
             batch_num,
             getattr(inner, "_global_step", 0),
+            gen=manifest["end_gen"],
         )
         optimizer = backend_shim.make_optimizer(
             live_model, config, lr_schedule, True, loaded_state=optimizer
@@ -335,13 +366,14 @@ def _train_loop(golden_dir: Path, builder_proc=None):
             logging.info(f"Validation, SWA model (window end gen {end_gen})...")
             train.val(swa_model, mode=train.Mode.RL, val_ds=val_ds, batch_num=end_gen)
             model_utils.save(swa_model, str(models_dir), end_gen)
-            live_ckpt_dir = models_dir / "_live"
-            live_ckpt_dir.mkdir(exist_ok=True)
-            save_model(
-                live_model,
-                str(live_ckpt_dir / f"live_{end_gen:04d}{MODEL_EXT}"),
-                optimizer=optimizer,
-            )
+            if end_gen % FLAGS.live_ckpt_every_gens == 0:
+                live_ckpt_dir = models_dir / "_live"
+                live_ckpt_dir.mkdir(exist_ok=True)
+                save_model(
+                    live_model,
+                    str(live_ckpt_dir / f"live_{end_gen:04d}{MODEL_EXT}"),
+                    optimizer=optimizer,
+                )
 
         # Restart point: live + optimizer, SWA weights, then the state file last.
         save_model(live_model, live_model_path, optimizer=optimizer)

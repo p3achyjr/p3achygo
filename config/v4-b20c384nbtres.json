@@ -187,7 +187,12 @@
     "policy_head_channels": 48,
     "value_head_channels": 48,
     "c_val": 128,
-    "activation": "silu"
+    "activation": "silu",
+    "trunk_bn_eps": 1e-4,
+    "trunk_bn_zclip": 6.0,
+    "trunk_bn_zclip_scope": "post_transformer",
+    "trunk_bn_zclip_extra": ["conv_down.bn", "reduce_bn", "expand_bn"],
+    "trunk_bn_zclip_extra_c": 10.0
   },
   "games_first_gen": 5000,
   "games_per_gen": 5000,

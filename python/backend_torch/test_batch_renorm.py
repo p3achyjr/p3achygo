@@ -167,6 +167,75 @@ def test_post_transformer_scope():
     assert [
         n for n, m in lm.blocks.named_modules() if getattr(m, "zclip", 0.0) > 0
     ] == ["1.conv_up.bn"]
+    # Extra BNs get their own threshold, and a reload from the saved config keeps them.
+    extra = dict(cfg)
+    extra.update(
+        trunk_bn_zclip_extra=["0.reduce_bn", "1.conv_down.bn"],
+        trunk_bn_zclip_extra_c=20.0,
+    )
+    em = _model_from_config(extra)
+    got = {
+        n: m.zclip for n, m in em.blocks.named_modules() if getattr(m, "zclip", 0.0) > 0
+    }
+    assert got == {
+        "1.conv_up.bn": 10.0,
+        "2.res1.layers.0.bn": 10.0,
+        "0.reduce_bn": 20.0,
+        "1.conv_down.bn": 20.0,
+    }
+    rm = _model_from_config(dict(em._config))
+    assert {
+        n: m.zclip for n, m in rm.blocks.named_modules() if getattr(m, "zclip", 0.0) > 0
+    } == got
+
+
+def test_model_config_trunk_bn_keys():
+    """Run-config model_config trunk_bn_* keys: applied at creation (extra names
+    as suffixes), saved as full names, re-applied on load."""
+    from backend_torch.model_utils import _model_from_config
+    from rl_loop.model_utils import new_model
+
+    arch = {
+        "trunk": [
+            ["nbt", {"output_channels": 32, "bottleneck_channels": 16, "conv_size": 3}],
+            [
+                "transformer_btl",
+                {
+                    "embed_dim": 16,
+                    "num_heads": 2,
+                    "output_dim": 32,
+                    "num_blocks": 2,
+                    "proj_conv_size": 1,
+                },
+            ],
+        ],
+        "policy_head_channels": 8,
+        "value_head_channels": 8,
+        "c_val": 16,
+        "trunk_bn_eps": 1e-4,
+        "trunk_bn_zclip": 6.0,
+        "trunk_bn_zclip_scope": "post_transformer",
+        "trunk_bn_zclip_extra": ["conv_down.bn", "reduce_bn"],
+        "trunk_bn_zclip_extra_c": 10.0,
+    }
+    want = {"1.conv_up.bn": 6.0, "1.conv_down.bn": 10.0, "0.reduce_bn": 10.0}
+    m = new_model("p3achygo", arch, "muon")
+    for model in (m, _model_from_config(dict(m._config))):
+        got = {
+            n: b.zclip
+            for n, b in model.blocks.named_modules()
+            if getattr(b, "zclip", 0.0) > 0
+        }
+        assert got == want, got
+        eps = {
+            b.eps for b in model.blocks.modules() if isinstance(b, torch.nn.BatchNorm2d)
+        }
+        assert eps == {1e-4}, eps
+        assert not any(k.startswith("trunk_bn") for k in model._config["generic_arch"])
+    assert sorted(m._config["trunk_bn_zclip_extra"]) == [
+        "0.reduce_bn",
+        "1.conv_down.bn",
+    ]
 
 
 if __name__ == "__main__":
@@ -176,4 +245,5 @@ if __name__ == "__main__":
     test_zclip_eval_and_fold()
     test_zclip_only_subset()
     test_post_transformer_scope()
+    test_model_config_trunk_bn_keys()
     print("ok")
