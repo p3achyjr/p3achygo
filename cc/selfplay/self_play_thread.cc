@@ -45,19 +45,18 @@ static constexpr int kShouldLogShard = 8;
 // at 77.2 over 2.9M fast moves (2026-12-19).
 static constexpr float kVfsInitAnchorRatio = 1.55f;
 static constexpr float kVfsGain = 0.001f;
-std::mutex vfs_mu;
-float vfs_anchor = -1.0f;
 
 // Returns the fast-move request for `n_pre` reused root visits and updates the
 // anchor. Sets `anchor_used` to the anchor before the update.
-int VfsRequest(int n_pre, int target, float* anchor_used) {
-  std::lock_guard<std::mutex> lock(vfs_mu);
-  if (vfs_anchor < 0.0f) vfs_anchor = kVfsInitAnchorRatio * target;
-  int n = std::max(0, static_cast<int>(std::lround(vfs_anchor - n_pre / 2.0f)));
+static int VfsRequest(int n_pre, int target, float* anchor_used) {
+  static std::mutex mu;
+  static float anchor = kVfsInitAnchorRatio * target;
+  std::lock_guard<std::mutex> lock(mu);
+  int n = std::max(0, static_cast<int>(std::lround(anchor - n_pre / 2.0f)));
   // SearchRoot treats n == 1 as a raw-policy sample, so use the tree instead.
   if (n == 1) n = 0;
-  *anchor_used = vfs_anchor;
-  vfs_anchor += kVfsGain * (target - n);
+  *anchor_used = anchor;
+  anchor += kVfsGain * (target - n);
   return n;
 }
 
