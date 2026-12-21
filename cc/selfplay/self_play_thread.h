@@ -79,6 +79,11 @@ struct SPConfig {
   const bool early_stopping_enabled;
   // Start positions for kSgfPos games. Empty disables kSgfPos.
   const std::vector<SgfPos> sgfpos = {};
+  // Variable fast search: a fast move requests
+  // n = max(0, round(A - n_pre / 2)) visits, n_pre = reused root visits. A is
+  // shared by all threads and adjusted online so that the mean request equals
+  // default_params.n. If false, every fast move uses default_params.n.
+  const bool variable_fast_search = false;
 };
 
 void Run(size_t seed, int thread_id, nn::NNInterface* nn_interface,

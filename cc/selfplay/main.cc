@@ -84,6 +84,10 @@ ABSL_FLAG(std::string, sel_mult_calibration_file, "",
           "hardcoded defaults in SelMultCalibration are used.");
 ABSL_FLAG(bool, early_stopping_enabled, false,
           "Whether to enable stopping search early.");
+ABSL_FLAG(bool, variable_fast_search, false,
+          "Fast moves request max(0, round(A - n_pre / 2)) visits, with A "
+          "adjusted online so that the mean request equals "
+          "--gumbel_default_n.");
 ABSL_FLAG(std::string, sgfpos_path, "",
           "Path to the sgfpos start positions (see LoadSgfPos). If empty, no "
           "games start from sgfpos positions.");
@@ -372,7 +376,8 @@ int main(int argc, char** argv) {
             absl::GetFlag(FLAGS_bias_cache_lambda),
             absl::GetFlag(FLAGS_bias_cache_alpha),
             absl::GetFlag(FLAGS_nonroot_var_scale_prior_visits), fork_params,
-            calibration, absl::GetFlag(FLAGS_early_stopping_enabled), sgfpos});
+            calibration, absl::GetFlag(FLAGS_early_stopping_enabled), sgfpos,
+            absl::GetFlag(FLAGS_variable_fast_search)});
     threads.emplace_back(std::move(thread));
   }
 
