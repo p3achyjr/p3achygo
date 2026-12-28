@@ -22,6 +22,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -64,6 +65,9 @@ ABSL_FLAG(int, seed_max, 400, "Seed tree size s ~ U{0..seed_max}.");
 ABSL_FLAG(int, var_total, 600, "VAR arm runs Gumbel(var_total - s).");
 ABSL_FLAG(int, fixed_n, 400, "FIX arm runs Gumbel(fixed_n).");
 ABSL_FLAG(int, oracle_n, 3200, "Oracle Gumbel visits.");
+ABSL_FLAG(int, half_a, 500,
+          "HALF arm runs Gumbel(max(half_floor, half_a - s/2)).");
+ABSL_FLAG(int, half_floor, 200, "HALF arm visit floor.");
 ABSL_FLAG(int, k, 16, "Gumbel k for every search.");
 ABSL_FLAG(float, noise_scaling, 1.0f, "Gumbel noise scaling, every search.");
 ABSL_FLAG(uint64_t, run_seed, 20261125, "Base RNG seed.");
@@ -89,7 +93,8 @@ using Policy = std::array<float, constants::kMaxMovesPerPosition>;
 constexpr int64_t kTimeoutUs = 400;
 constexpr char kHeader[] =
     "idx\tcolor\tstones\tkomi\ts\tseed_n\tseed_fp_match\tvar_req\tvar_spent\t"
-    "fix_spent\toracle_spent\tvar_move\tfix_move\toracle_move\n";
+    "fix_spent\toracle_spent\tvar_move\tfix_move\toracle_move\thalf_req\t"
+    "half_spent\thalf_move\n";
 
 struct Position {
   int idx;
@@ -212,17 +217,25 @@ void Worker(nn::NNInterface* nn, int tid, int num_threads,
     const ArmResult var = RunArm(nn, tid, p, s, var_req, seed_seed, arm_seed);
     const ArmResult fix = RunArm(nn, tid, p, s, absl::GetFlag(FLAGS_fixed_n),
                                  seed_seed, arm_seed);
+    const int half_req = std::max(
+        absl::GetFlag(FLAGS_half_floor),
+        static_cast<int>(std::round(absl::GetFlag(FLAGS_half_a) - s / 2.0f)));
+    const ArmResult half = RunArm(nn, tid, p, s, half_req, seed_seed, arm_seed);
 
     int stones = 0;
     for (Color c : p.board) stones += c != EMPTY;
     absl::MutexLock l(out_mu);
-    std::fprintf(
-        tsv, "%d\t%d\t%d\t%.1f\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\n",
-        p.idx, static_cast<int>(p.color), stones, p.komi, s, var.seed_n,
-        var.seed_n == fix.seed_n && var.seed_fp == fix.seed_fp, var_req,
-        var.spent, fix.spent, oracle_spent, var.move, fix.move, oracle_move);
-    for (const Policy* pol : {&prior, &oracle_t, &var.pi_t, &fix.pi_t,
-                              &oracle_pi, &var.pi, &fix.pi, &var.seed_pi}) {
+    std::fprintf(tsv,
+                 "%d\t%d\t%d\t%.1f\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%"
+                 "d\t%d\t%d\n",
+                 p.idx, static_cast<int>(p.color), stones, p.komi, s,
+                 var.seed_n,
+                 var.seed_n == fix.seed_n && var.seed_fp == fix.seed_fp,
+                 var_req, var.spent, fix.spent, oracle_spent, var.move,
+                 fix.move, oracle_move, half_req, half.spent, half.move);
+    for (const Policy* pol :
+         {&prior, &oracle_t, &var.pi_t, &fix.pi_t, &oracle_pi, &var.pi, &fix.pi,
+          &var.seed_pi, &half.pi_t, &half.pi}) {
       std::fwrite(pol->data(), sizeof(float), pol->size(), pols);
     }
     std::fflush(tsv);

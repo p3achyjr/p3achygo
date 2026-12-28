@@ -9,6 +9,7 @@
 #include "cc/constants/constants.h"
 #include "cc/core/file_log_sink.h"
 #include "cc/core/probability.h"
+#include "cc/eval/flag_prob.h"
 #include "cc/game/game.h"
 #include "cc/mcts/bias_cache.h"
 #include "cc/mcts/gumbel.h"
@@ -166,6 +167,8 @@ void PlayEvalGame(size_t seed, int game_id, int total_num_workers,
   float cand_total_time = 0;
   int cur_turns = 0;
   int cand_turns = 0;
+  int cur_flag_moves = 0, cur_flagged = 0, cand_flag_moves = 0,
+      cand_flagged = 0;
 
   auto color_to_move = BLACK;
   while (!game.IsGameOver()) {
@@ -259,8 +262,30 @@ void PlayEvalGame(size_t seed, int game_id, int total_num_workers,
                         .set_noise_scaling(active_cfg.noise_scaling)
                         .set_early_stopping_enabled(
                             active_cfg.early_stopping_for_gumbel)
+                        .set_nonroot_var_scale_prior_visits(
+                            active_cfg.nonroot_var_scale_prior_visits)
                         .build());
       move = gumbel_res.mcts_move;
+      if (!active_cfg.use_puct && active_cfg.flag_ext_total > active_cfg.n) {
+        const bool active_is_cur_ = (color_to_move == BLACK) == cur_is_black;
+        (active_is_cur_ ? cur_flag_moves : cand_flag_moves) += 1;
+        if (eval::FlagProb(player_tree, gumbel_res.pi_improved,
+                           active_cfg.flag_w) >= active_cfg.flag_w[37]) {
+          (active_is_cur_ ? cur_flagged : cand_flagged) += 1;
+          move = gumbel
+                     .SearchRoot(
+                         probability, game, player_table, player_tree,
+                         color_to_move,
+                         mcts::GumbelSearchParams::Builder()
+                             .set_n(active_cfg.flag_ext_total - active_cfg.n)
+                             .set_k(active_cfg.k)
+                             .set_noise_scaling(active_cfg.noise_scaling)
+                             .set_nonroot_var_scale_prior_visits(
+                                 active_cfg.nonroot_var_scale_prior_visits)
+                             .build())
+                     .mcts_move;
+        }
+      }
     }
     auto end = std::chrono::high_resolution_clock::now();
     auto search_dur =
@@ -505,6 +530,12 @@ void PlayEvalGame(size_t seed, int game_id, int total_num_workers,
             << (player_resigned != EMPTY ? "R"
                                          : absl::StrFormat("%.1f", score_diff))
             << ") Move Num=" << game.num_moves();
+  LOG(INFO) << absl::StrFormat(
+      "FLAGSTATS game=%d cand=%s cur_vis=%d cur_turns=%d cur_flag=%d/%d "
+      "cand_vis=%d cand_turns=%d cand_flag=%d/%d",
+      game_id, cur_is_black ? "W" : "B", cur_total_visits, cur_turns,
+      cur_flagged, cur_flag_moves, cand_total_visits, cand_turns, cand_flagged,
+      cand_flag_moves);
 
   const std::string& b_name = black_cfg.name;
   const std::string& w_name = white_cfg.name;

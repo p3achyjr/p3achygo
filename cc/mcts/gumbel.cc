@@ -180,6 +180,17 @@ std::array<float, constants::kMaxMovesPerPosition> ComputeRootImprovedPolicy(
 // Compute completedQ = {q(a) if N(a) > 0, v_mixed otherwise }.
 std::array<float, constants::kMaxMovesPerPosition> ComputeImprovedPolicy(
     const TreeNode* node) {
+  if (g_paper_sigma) {  // study hook: paper sigma (kVisit + max child visits)
+    constexpr float kQRange = 3.0f;
+    const auto q_norm = [](float q) { return (q + 1.5f) / kQRange; };
+    const float v_mix = q_norm(VMixed(node));
+    alignas(MM_ALIGN) std::array<float, constants::kMaxMovesPerPosition> l;
+    for (int a = 0; a < constants::kMaxMovesPerPosition; ++a)
+      l[a] = node->move_logits[a] +
+             QTransform(NAction(node, a) > 0 ? q_norm(Q(node, a)) : v_mix,
+                        MaxN(node));
+    return core::SoftmaxV(l);
+  }
   return ComputeImprovedPolicy(node, MaxN(node));
 }
 
@@ -466,10 +477,15 @@ GumbelResult GumbelEvaluator::SearchRoot(core::Probability& probability,
                                        : 0)
                 .build();
         PuctSearchPolicy nonroot_policy(nonroot_puct_params);
-        SearchPath search_path = Search(
-            probability, search_game, node_table, child,
-            game::OppositeColor(color_to_move), color_to_move,
-            root->init_score_est, &nonroot_policy, /*first_is_root=*/false);
+        GumbelNonRootSearchPolicy nonroot_gumbel_policy;  // study hook
+        SearchPath search_path =
+            Search(probability, search_game, node_table, child,
+                   game::OppositeColor(color_to_move), color_to_move,
+                   root->init_score_est,
+                   g_nonroot_gumbel
+                       ? static_cast<SearchPolicy*>(&nonroot_gumbel_policy)
+                       : static_cast<SearchPolicy*>(&nonroot_policy),
+                   /*first_is_root=*/false);
 
         // update tree
         const bool use_idempotent_updates =
@@ -504,6 +520,17 @@ GumbelResult GumbelEvaluator::SearchRoot(core::Probability& probability,
 
     update_qtransform(k);
     std::sort(gmove_info, gmove_info + k, GumbelMoveInfoGreater);
+    if (g_halving_log != nullptr) {
+      const int round = static_cast<int>(std::log2(static_cast<float>(m) / k));
+      for (int i = 0; i < k; ++i) {
+        const int a = gmove_info[i].move_encoding;
+        if (a == game::kInvalidMoveEncoding) continue;
+        g_halving_log->push_back({round, a, NAction(root, a), Q(root, a),
+                                  gmove_info[i].gumbel_noise +
+                                      gmove_info[i].logit +
+                                      gmove_info[i].qtransform});
+      }
+    }
     k /= 2;
   }
 
@@ -515,7 +542,12 @@ GumbelResult GumbelEvaluator::SearchRoot(core::Probability& probability,
       2 * std::log(static_cast<float>(theoretical_winner_visits + 1));
   std::array<float, constants::kMaxMovesPerPosition> pi_improved =
       ComputeRootImprovedPolicy(root, masked_logits, top_k_actions,
-                                visit_advantage);
+                                g_paper_sigma ? MaxN(root) : visit_advantage);
+  if (g_alt_pi != nullptr) {  // study hook: target under the other sigma
+    *g_alt_pi =
+        ComputeRootImprovedPolicy(root, masked_logits, top_k_actions,
+                                  g_paper_sigma ? visit_advantage : MaxN(root));
+  }
 
   Loc raw_nn_move = game::AsLoc(Argmax(root->move_logits));
   Loc mcts_move = tau > 0.0f ? game::AsLoc(SampleFromPolicy(
@@ -600,6 +632,79 @@ GumbelResult GumbelEvaluator::SearchRoot(core::Probability& probability,
 
 // Search using PUCT to select root actions. Still uses Gumbel planning at
 // non-root nodes.
+GumbelEvaluator::AllocResult GumbelEvaluator::SearchRootAlloc(
+    core::Probability& probability, Game& game, NodeTable* node_table,
+    TreeNode* const root, Color color_to_move, GumbelSearchParams params,
+    const RootAllocFn& alloc) {
+  // Preamble copied from SearchRoot (keep RNG call order identical).
+  const int n = params.n;
+  int k = params.k;
+  if (root->state == TreeNodeState::kNew) {
+    leaf_evaluator_.EvaluateRoot(probability, game, root, color_to_move);
+    AssignBiasCacheEntry(game, root);
+  }
+  const auto num_moves = constants::kMaxMovesPerPosition;
+  int k_valid = 0;
+  GumbelMoveInfo gmove_info[constants::kMaxMovesPerPosition]{};
+  for (int i = 0; i < num_moves; ++i) {
+    if ((params.disable_pass && i == constants::kPassMoveEncoding) ||
+        !game.IsValidMove(i, color_to_move)) {
+      gmove_info[i].logit = kSmallLogit;
+      gmove_info[i].gumbel_noise = 0;
+      gmove_info[i].qtransform = 0;
+      continue;
+    }
+    gmove_info[i].prob = root->move_probs[i];
+    gmove_info[i].logit = root->move_logits[i];
+    gmove_info[i].gumbel_noise =
+        params.noise_scaling * probability.GumbelSample();
+    gmove_info[i].move_encoding = i;
+    gmove_info[i].move_loc = game::AsLoc(i);
+    ++k_valid;
+  }
+  k = std::min(k_valid, k);
+  std::sort(gmove_info, gmove_info + num_moves, GumbelMoveInfoGreater);
+  AllocResult res;
+  for (int i = 0; i < k; ++i) {
+    res.topk.push_back(gmove_info[i].move_encoding);
+    res.gumbel.push_back(gmove_info[i].gumbel_noise);
+    res.logit.push_back(gmove_info[i].logit);
+  }
+  const bool enable_var_scaling = params.nonroot_var_scale_prior_visits >= 0;
+  const PuctParams nonroot_puct_params =
+      PuctParams::Builder()
+          .set_enable_var_scaling(enable_var_scaling)
+          .set_var_scale_prior_visits(
+              enable_var_scaling ? params.nonroot_var_scale_prior_visits : 0)
+          .build();
+  for (int t = 0; t < n; ++t) {
+    const int a = alloc(root, res, t);
+    CHECK(core::InlinedVecContains(res.topk, a))
+        << "alloc returned a move outside the top-k: " << a;
+    Game search_game = game;
+    const Loc loc = game::AsLoc(a);
+    search_game.PlayMove(loc, color_to_move);
+    if (!root->children[a]) {
+      root->children[a] = node_table->GetOrCreate(
+          search_game.board().hash(), game::OppositeColor(color_to_move),
+          search_game.IsGameOver());
+    }
+    TreeNode* child = root->children[a];
+    PuctSearchPolicy nonroot_policy(nonroot_puct_params);
+    SearchPath search_path =
+        Search(probability, search_game, node_table, child,
+               game::OppositeColor(color_to_move), color_to_move,
+               root->init_score_est, &nonroot_policy, /*first_is_root=*/false);
+    const bool use_idempotent_updates =
+        node_table->is_graph() || (bias_cache_ != nullptr);
+    Backward(search_path, nonroot_puct_params, use_idempotent_updates);
+    root->child_visits[a] += 1;
+    ++res.visits;
+  }
+  AdvanceState(root);
+  return res;
+}
+
 GumbelResult GumbelEvaluator::SearchRootPuct(core::Probability& probability,
                                              game::Game& game,
                                              NodeTable* node_table,

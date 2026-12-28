@@ -187,6 +187,17 @@ class NNInterface final {
                                     core::Probability& probability)
       ABSL_LOCKS_EXCLUDED(mu_);
 
+  // Study helper (2026-11-27): uncached inference under a fixed symmetry
+  // (result mapped back to the original frame).
+  NNInferResult LoadAndGetInferenceSym(int thread_id, const game::Game& game,
+                                       game::Color color_to_move,
+                                       game::Symmetry sym)
+      ABSL_LOCKS_EXCLUDED(mu_) {
+    LoadBatch(thread_id, game, color_to_move, sym);
+    SignalLoadedAndBlockUntilReady(thread_id);
+    return GetBatch(thread_id, sym);
+  }
+
   // Just get ownership.
   std::array<float, constants::kNumBoardLocs> LoadAndGetOwnership(
       int thread_id, const game::Game& game, game::Color color_to_move)

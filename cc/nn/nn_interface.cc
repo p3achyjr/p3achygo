@@ -180,6 +180,9 @@ std::array<float, constants::kNumBoardLocs> NNInterface::LoadAndGetOwnership(
   // Inference result is now ready.
   std::array<float, constants::kNumBoardLocs> ownership;
   engine_->GetOwnership(thread_id, ownership);
+  // 2026-11-27 study fix: clear res_ready as GetBatch does; otherwise Infer()
+  // sees an unread result forever and stalls.
+  thread_info_[thread_id].res_ready.store(false, std::memory_order_release);
   return ownership;
 }
 

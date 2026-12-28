@@ -43,6 +43,94 @@ if(BUILD_BINARIES)
         dl
     )
 
+    add_executable(oracle_miss_study
+        oracle_miss_study.cc
+    )
+    target_link_libraries(oracle_miss_study PRIVATE
+        core_impl
+        game
+        gumbel
+        node_table
+        nn_interface
+        engine_factory
+        tfrecord
+        tf_example_proto
+        absl::flags
+        absl::flags_parse
+        absl::log
+        absl::log_initialize
+        absl::synchronization
+        absl::check
+        m
+        dl
+    )
+add_executable(miss_signals
+        miss_signals.cc
+    )
+    target_link_libraries(miss_signals PRIVATE
+        core_impl
+        game
+        gumbel
+        node_table
+        nn_interface
+        engine_factory
+        tfrecord
+        tf_example_proto
+        absl::flags
+        absl::flags_parse
+        absl::log
+        absl::log_initialize
+        absl::synchronization
+        absl::check
+        m
+        dl
+    )
+add_executable(puct_oracle
+        puct_oracle.cc
+    )
+    target_link_libraries(puct_oracle PRIVATE
+        core_impl
+        game
+        gumbel
+        player_config
+        node_table
+        nn_interface
+        engine_factory
+        tfrecord
+        tf_example_proto
+        absl::flags
+        absl::flags_parse
+        absl::log
+        absl::log_initialize
+        absl::synchronization
+        absl::check
+        m
+        dl
+    )
+
+    add_executable(visit_ladder
+        visit_ladder.cc
+    )
+    target_link_libraries(visit_ladder PRIVATE
+        core_impl
+        game
+        gumbel
+        node_table
+        nn_interface
+        engine_factory
+        tfrecord
+        tf_example_proto
+        absl::flags
+        absl::flags_parse
+        absl::log
+        absl::log_initialize
+        absl::synchronization
+        absl::check
+        absl::strings
+        m
+        dl
+    )
+
     add_executable(reuse_visits_study
         reuse_visits_study.cc
     )
@@ -172,3 +260,274 @@ if(BUILD_BINARIES)
         dl
     )
 endif()
+add_executable(continue_study
+        continue_study.cc
+    )
+    target_link_libraries(continue_study PRIVATE
+        core_impl
+        game
+        gumbel
+        node_table
+        nn_interface
+        engine_factory
+        tfrecord
+        tf_example_proto
+        absl::flags
+        absl::flags_parse
+        absl::log
+        absl::log_initialize
+        absl::synchronization
+        absl::check
+        m
+        dl
+    )
+add_executable(reuse_cont_study
+        reuse_cont_study.cc
+    )
+    target_link_libraries(reuse_cont_study PRIVATE
+        core_impl
+        game
+        gumbel
+        node_table
+        nn_interface
+        engine_factory
+        tfrecord
+        tf_example_proto
+        absl::flags
+        absl::flags_parse
+        absl::log
+        absl::log_initialize
+        absl::synchronization
+        absl::check
+        absl::strings
+        m
+        dl
+    )
+add_executable(reuse_full_study
+        reuse_full_study.cc
+    )
+    target_link_libraries(reuse_full_study PRIVATE
+        core_impl
+        game
+        gumbel
+        node_table
+        nn_interface
+        engine_factory
+        tfrecord
+        tf_example_proto
+        absl::flags
+        absl::flags_parse
+        absl::log
+        absl::log_initialize
+        absl::synchronization
+        absl::check
+        absl::strings
+        m
+        dl
+    )
+add_executable(reuse_child_study
+        reuse_child_study.cc
+    )
+    target_link_libraries(reuse_child_study PRIVATE
+        core_impl
+        game
+        gumbel
+        node_table
+        nn_interface
+        engine_factory
+        tfrecord
+        tf_example_proto
+        absl::flags
+        absl::flags_parse
+        absl::log
+        absl::log_initialize
+        absl::synchronization
+        absl::check
+        absl::strings
+        m
+        dl
+    )
+
+add_executable(reuse_pre_study
+        reuse_pre_study.cc
+    )
+    target_link_libraries(reuse_pre_study PRIVATE
+        core_impl
+        game
+        gumbel
+        node_table
+        nn_interface
+        engine_factory
+        tfrecord
+        tf_example_proto
+        absl::flags
+        absl::flags_parse
+        absl::log
+        absl::log_initialize
+        absl::synchronization
+        absl::check
+        absl::strings
+        m
+        dl
+    )
+
+add_executable(reuse_grid_study
+        reuse_grid_study.cc
+    )
+    target_link_libraries(reuse_grid_study PRIVATE
+        core_impl
+        game
+        gumbel
+        node_table
+        nn_interface
+        engine_factory
+        tfrecord
+        tf_example_proto
+        absl::flags
+        absl::flags_parse
+        absl::log
+        absl::log_initialize
+        absl::synchronization
+        absl::check
+        absl::strings
+        m
+        dl
+    )
+
+add_executable(gain_signals_study
+        gain_signals_study.cc
+    )
+    target_link_libraries(gain_signals_study PRIVATE
+        core_impl
+        game
+        gumbel
+        node_table
+        nn_interface
+        engine_factory
+        tfrecord
+        tf_example_proto
+        absl::flags
+        absl::flags_parse
+        absl::log
+        absl::log_initialize
+        absl::synchronization
+        absl::check
+        absl::strings
+        m
+        dl
+    )
+
+add_executable(lever_study
+        lever_study.cc
+    )
+    target_link_libraries(lever_study PRIVATE
+        core_impl
+        game
+        gumbel
+        node_table
+        nn_interface
+        engine_factory
+        tfrecord
+        tf_example_proto
+        absl::flags
+        absl::flags_parse
+        absl::log
+        absl::log_initialize
+        absl::synchronization
+        absl::check
+        absl::strings
+        m
+        dl
+    )
+
+add_executable(flag_check
+        flag_check.cc
+    )
+    target_link_libraries(flag_check PRIVATE
+        core_impl
+        game
+        gumbel
+        node_table
+        nn_interface
+        engine_factory
+        tfrecord
+        tf_example_proto
+        absl::flags
+        absl::flags_parse
+        absl::log
+        absl::log_initialize
+        absl::synchronization
+        absl::check
+        absl::strings
+        m
+        dl
+    )
+
+add_executable(fast_study
+        fast_study.cc
+    )
+    target_link_libraries(fast_study PRIVATE
+        core_impl
+        game
+        gumbel
+        node_table
+        nn_interface
+        engine_factory
+        tfrecord
+        tf_example_proto
+        absl::flags
+        absl::flags_parse
+        absl::log
+        absl::log_initialize
+        absl::synchronization
+        absl::check
+        absl::strings
+        m
+        dl
+    )
+
+add_executable(lcb_study
+        lcb_study.cc
+    )
+    target_link_libraries(lcb_study PRIVATE
+        core_impl
+        game
+        gumbel
+        node_table
+        nn_interface
+        engine_factory
+        tfrecord
+        tf_example_proto
+        absl::flags
+        absl::flags_parse
+        absl::log
+        absl::log_initialize
+        absl::synchronization
+        absl::check
+        absl::strings
+        m
+        dl
+    )
+
+add_executable(alloc_study
+        alloc_study.cc
+    )
+    target_link_libraries(alloc_study PRIVATE
+        core_impl
+        game
+        gumbel
+        node_table
+        nn_interface
+        engine_factory
+        tfrecord
+        tf_example_proto
+        absl::flags
+        absl::flags_parse
+        absl::log
+        absl::log_initialize
+        absl::synchronization
+        absl::check
+        absl::strings
+        m
+        dl
+    )

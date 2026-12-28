@@ -148,6 +148,17 @@ struct PlayerSearchConfig {
   // 0 = auto: min(3/4 of RAM, RAM - 4 GiB) minus the NN cache's maximum size,
   // where RAM is physical RAM or the cgroup memory limit if lower.
   int ponder_max_tree_mb = 0;
+
+  // 2026-11-30 flag + extend study (Gumbel path only). Gumbel non-root PUCT var
+  // scaling prior visits (-1 = off; GumbelSearchParams default 10).
+  // flag_ext_total > 0: search n, score the logistic flag (flag_model file: 12
+  // means, 12 stds, 12 coefs, intercept, threshold, whitespace-separated); if p
+  // >= threshold continue the same tree to flag_ext_total total visits and play
+  // the continuation's move.
+  int nonroot_var_scale_prior_visits = 10;
+  int flag_ext_total = 0;
+  std::string flag_model = "";
+  std::vector<float> flag_w;
 };
 
 namespace internal {
@@ -220,6 +231,17 @@ inline PlayerSearchConfig ParsePlayerConfigFile(const std::string& path) {
       cfg.noise_scaling = std::stof(val);
     else if (key == "early_stopping_for_gumbel")
       cfg.early_stopping_for_gumbel = internal::ParseBool(val);
+    else if (key == "nonroot_var_scale_prior_visits")
+      cfg.nonroot_var_scale_prior_visits = std::stoi(val);
+    else if (key == "flag_ext_total")
+      cfg.flag_ext_total = std::stoi(val);
+    else if (key == "flag_model") {
+      cfg.flag_model = val;
+      std::ifstream wf(val);
+      for (float x; wf >> x;) cfg.flag_w.push_back(x);
+      if (cfg.flag_w.size() != 38)
+        throw std::runtime_error("flag_model needs 38 floats: " + val);
+    }
     // PUCT (shared)
     else if (key == "use_puct")
       cfg.use_puct = internal::ParseBool(val);
@@ -358,6 +380,9 @@ inline std::string FormatPlayerConfigs(const PlayerSearchConfig& cur,
   ROW(k, i_);
   ROW(noise_scaling, f);
   ROW(early_stopping_for_gumbel, b);
+  ROW(nonroot_var_scale_prior_visits, i_);
+  ROW(flag_ext_total, i_);
+  ROW(flag_model, s);
   ROW(use_puct, b);
   ROW(c_puct, f);
   ROW(c_puct_visit_scaling, f);

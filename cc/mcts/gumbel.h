@@ -1,6 +1,10 @@
 #ifndef MCTS_GUMBEL_H_
 #define MCTS_GUMBEL_H_
 
+#include <array>
+#include <functional>
+#include <vector>
+
 #include "cc/constants/constants.h"
 #include "cc/core/probability.h"
 #include "cc/game/color.h"
@@ -13,6 +17,28 @@
 #include "cc/nn/nn_interface.h"
 
 namespace mcts {
+
+// Study hook (2026-11-27 gain-signal study): when non-null, SearchRoot appends
+// one entry per surviving candidate at the end of every sequential-halving
+// round: {round, move_encoding, N, Q, ordering score}. No effect when null.
+struct HalvingLogEntry {
+  int round;
+  int a;
+  float n;
+  float q;
+  float score;
+};
+inline thread_local std::vector<HalvingLogEntry>* g_halving_log = nullptr;
+// Study hooks (2026-11-30 sigma x non-root lever study). Defaults = production
+// behaviour. g_nonroot_gumbel: below the root use GumbelNonRootSearchPolicy
+// (paper) instead of PUCT. g_paper_sigma: sigma visit term = max child visits
+// (paper) instead of 2 ln(...): at the root target, and in the
+//   non-root Gumbel improved policy. g_alt_pi: if non-null, SearchRoot writes
+//   the root target under the OTHER sigma.
+inline thread_local bool g_nonroot_gumbel = false;
+inline thread_local bool g_paper_sigma = false;
+inline thread_local std::array<float, constants::kMaxMovesPerPosition>*
+    g_alt_pi = nullptr;
 
 struct ChildStats {
   game::Loc move;
@@ -131,6 +157,24 @@ class GumbelEvaluator final {
                           game::Color color_to_move, GumbelSearchParams params);
 
   // Performs a full PUCT search.
+  // Study hook (2026-12-03 root-allocation study): top-k Gumbel sampling
+  // exactly as SearchRoot (same RNG calls, same order), then params.n root
+  // simulations, each on the top-k child returned by alloc(root, topk, t). No
+  // halving. Below the root: as SearchRoot. Returns the top-k (Gumbel order)
+  // with noise and logits.
+  struct AllocResult {
+    absl::InlinedVector<int, 16> topk;
+    absl::InlinedVector<float, 16> gumbel, logit;
+    uint32_t visits = 0;
+  };
+  using RootAllocFn = std::function<int(TreeNode* root, const AllocResult& ar,
+                                        int t)>;  // ar: topk + gumbel + logit
+  AllocResult SearchRootAlloc(core::Probability& probability, game::Game& game,
+                              NodeTable* node_table, TreeNode* root,
+                              game::Color color_to_move,
+                              GumbelSearchParams params,
+                              const RootAllocFn& alloc);
+
   GumbelResult SearchRootPuct(core::Probability& probability, game::Game& game,
                               NodeTable* node_table, TreeNode* root,
                               game::Color color_to_move, int n,
