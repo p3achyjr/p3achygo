@@ -54,6 +54,10 @@ struct GumbelSearchParams {
   // If true, no sequential halving: each of the k Gumbel candidates gets
   // round(n / k) visits in a single round.
   bool flat = false;
+  // If > 0 (and n > 5 k), seedmix allocation with mix weight w replaces
+  // sequential halving: 5 visits per top-k child, then a mixed visit share
+  // (see SeedmixSelect in gumbel.cc). 0 = sequential halving.
+  float seedmix_w = 0.0f;
 
   // Forward-declared; defined below once GumbelSearchParams is complete.
   class Builder;
@@ -96,6 +100,10 @@ class GumbelSearchParams::Builder {
   }
   Builder& set_flat(bool v) {
     p_.flat = v;
+    return *this;
+  }
+  Builder& set_seedmix_w(float v) {
+    p_.seedmix_w = v;
     return *this;
   }
   GumbelSearchParams build() const { return p_; }

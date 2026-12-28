@@ -79,6 +79,9 @@ struct SPConfig {
   const bool early_stopping_enabled;
   // Start positions for kSgfPos games. Empty disables kSgfPos.
   const std::vector<SgfPos> sgfpos = {};
+  // Seedmix mix weight for trainable-move searches (0 = sequential halving).
+  // Fast moves always use sequential halving.
+  const float seedmix_w = 0.0f;
 };
 
 void Run(size_t seed, int thread_id, nn::NNInterface* nn_interface,

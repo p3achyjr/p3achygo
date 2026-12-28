@@ -803,6 +803,9 @@ void Run(size_t seed, int thread_id, NNInterface* nn_interface,
                              .set_tau(tau)
                              .set_nonroot_var_scale_prior_visits(
                                  config.nonroot_var_scale_prior_visits)
+                             .set_seedmix_w(is_move_selected_for_training
+                                                ? config.seedmix_w
+                                                : 0.0f)
                              .build())
                    : gumbel_evaluator.SearchRootPuct(
                          probability, game, node_table.get(), root_node,

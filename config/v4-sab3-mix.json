@@ -1,0 +1,185 @@
+{
+  "num_generations": 250,
+  "model_config": {
+    "trunk": [
+      [
+        "nbt",
+        {
+          "output_channels": 192,
+          "bottleneck_channels": 96,
+          "conv_size": 3
+        }
+      ],
+      [
+        "transformer_btl",
+        {
+          "embed_dim": 96,
+          "num_heads": 3,
+          "output_dim": 192,
+          "num_blocks": 2,
+          "proj_conv_size": 1
+        }
+      ],
+      [
+        "nbt",
+        {
+          "output_channels": 192,
+          "bottleneck_channels": 96,
+          "conv_size": 3
+        }
+      ],
+      [
+        "transformer_btl",
+        {
+          "embed_dim": 96,
+          "num_heads": 3,
+          "output_dim": 192,
+          "num_blocks": 2,
+          "proj_conv_size": 1
+        }
+      ],
+      [
+        "nbt",
+        {
+          "output_channels": 192,
+          "bottleneck_channels": 96,
+          "conv_size": 3
+        }
+      ],
+      [
+        "transformer_btl",
+        {
+          "embed_dim": 96,
+          "num_heads": 3,
+          "output_dim": 192,
+          "num_blocks": 2,
+          "proj_conv_size": 1
+        }
+      ],
+      [
+        "nbt",
+        {
+          "output_channels": 192,
+          "bottleneck_channels": 96,
+          "conv_size": 3
+        }
+      ],
+      [
+        "transformer_btl",
+        {
+          "embed_dim": 96,
+          "num_heads": 3,
+          "output_dim": 192,
+          "num_blocks": 2,
+          "proj_conv_size": 1
+        }
+      ],
+      [
+        "nbt",
+        {
+          "output_channels": 192,
+          "bottleneck_channels": 96,
+          "conv_size": 3
+        }
+      ],
+      [
+        "transformer_btl",
+        {
+          "embed_dim": 96,
+          "num_heads": 3,
+          "output_dim": 192,
+          "num_blocks": 2,
+          "proj_conv_size": 1
+        }
+      ],
+      [
+        "nbt",
+        {
+          "output_channels": 192,
+          "bottleneck_channels": 96,
+          "conv_size": 3
+        }
+      ],
+      [
+        "transformer_btl",
+        {
+          "embed_dim": 96,
+          "num_heads": 3,
+          "output_dim": 192,
+          "num_blocks": 2,
+          "proj_conv_size": 1
+        }
+      ],
+      [
+        "nbt",
+        {
+          "output_channels": 192,
+          "bottleneck_channels": 96,
+          "conv_size": 3
+        }
+      ],
+      [
+        "transformer_btl",
+        {
+          "embed_dim": 96,
+          "num_heads": 3,
+          "output_dim": 192,
+          "num_blocks": 2,
+          "proj_conv_size": 1
+        }
+      ]
+    ],
+    "policy_head_channels": 48,
+    "value_head_channels": 48,
+    "c_val": 128,
+    "activation": "silu"
+  },
+  "games_first_gen": 5000,
+  "games_per_gen": 5000,
+  "batch_size": 256,
+  "lr_schedule": [
+    [
+      0,
+      0.0001
+    ]
+  ],
+  "lr_growth_window": 0,
+  "lr_transition_window": 0,
+  "extra_train_gens": 0,
+  "optimizer": "muon",
+  "muon_wd": 0.1,
+  "adam_wd": 0.1,
+  "adam_lr_ratio": 0.5,
+  "wd_auto_scale": true,
+  "wd_lr_max": 0.0001,
+  "wd_lr_exponent": 0.7,
+  "eval_k": 8,
+  "eval_n": 200,
+  "min_eval_n": 50,
+  "eval_n_growth_window": 200,
+  "min_train_selected_k": 16,
+  "min_train_selected_n": 256,
+  "max_train_selected_k": 16,
+  "max_train_selected_n": 256,
+  "min_train_default_k": 7,
+  "min_train_default_n": 50,
+  "max_train_default_k": 7,
+  "max_train_default_n": 50,
+  "n_growth_window": 150,
+  "k_growth_window": 120,
+  "use_seen_state_prob": 0.05,
+  "sel_mult_base": 0.0,
+  "sel_mult_scale_factor": 0.0,
+  "bias_cache_lambda": 0.3,
+  "bias_cache_alpha": 0.8,
+  "nonroot_var_scale_prior_visits": -1,
+  "muon_aurora": true,
+  "lr_warmup": false,
+  "_note": "2026-12-23 seedmix ablation, arm seedmix50. Old surprise A/B arm B setup on main b46deca + seedmix (branch p3achyjr/seedmix): banded weighting, full 256 k16 / fast 50 k7 fixed, 5000 games/gen, const LR 1e-4, bootstrap norm recipe via train_sp_eval --train_flags, auto-promote, no sgfpos, pipelined 192 thr / batch 96. model_0200 = local boot_1222 bootstrap (prod goldens 100-200); window seeded as prod at gen 200 (COUNTER 55592500, prod sp chunks 162-200). seedmix_w 0.5 (trainable moves only; fast moves sequential halving).",
+  "reuse_buffer_type": "goexploit",
+  "sgfpos_path": "",
+  "nn_timeout_us": 3000,
+  "surprise_weighting": "banded",
+  "nn_batch_size": 96,
+  "seedmix_w": 0.5
+}

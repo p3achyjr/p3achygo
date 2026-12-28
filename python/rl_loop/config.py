@@ -76,6 +76,9 @@ class RunConfig(object):
     # 2N threads queueing into the static engine of batch N (selfplay
     # --nn_batch_size). N must equal the engine batch, SELFPLAY_BATCH_SIZE.
     nn_batch_size: int = 0
+    # Seedmix root allocation mix weight for trainable moves (selfplay
+    # --seedmix_w). 0 = sequential halving. Fast moves always use it.
+    seedmix_w: float = 0.0
 
 
 def parse(run_id: str) -> RunConfig:
@@ -143,6 +146,7 @@ def parse(run_id: str) -> RunConfig:
         lr_warmup = obj.get("lr_warmup", False)
         surprise_weighting = obj.get("surprise_weighting", "legacy")
         nn_batch_size = obj.get("nn_batch_size", 0)
+        seedmix_w = obj.get("seedmix_w", 0.0)
 
         return RunConfig(
             from_existing_run,
@@ -195,4 +199,5 @@ def parse(run_id: str) -> RunConfig:
             lr_warmup=lr_warmup,
             surprise_weighting=surprise_weighting,
             nn_batch_size=nn_batch_size,
+            seedmix_w=seedmix_w,
         )

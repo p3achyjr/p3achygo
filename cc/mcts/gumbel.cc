@@ -183,6 +183,103 @@ std::array<float, constants::kMaxMovesPerPosition> ComputeImprovedPolicy(
   return ComputeImprovedPolicy(node, MaxN(node));
 }
 
+// Seedmix root allocation (2026-12-22 root-allocation study, arm seedmix50 in
+// cc/experiments/alloc_study.cc). Each top-k child first gets
+// kSeedmixSeedPerChild visits. Then each visit goes to
+// argmax_a t_a * (N + 1) - n_a, with N = top-k child visits and
+// t = w * psi + (1 - w) * s:
+// - psi_a = TTTS visit probability from P(best):
+//   psi_a = .5 P_a + .5 sum_{l != a} P_l P_a / (1 - P_l), with
+//   log P_a = .25 log(.98 pk_a + .02 / K)
+//             - sum_{b: q_b > q_a} (q_b - q_a)^2 / (2 (se_a^2 + se_b^2)).
+//   pk = prior renormalized over the top-k. Unvisited: q = root v, se = .25.
+// - s_a ~ (pw_a (1 - pw_a))^(1 / 1.6), pw = .75 pi + .25 pk, where pi is the
+//   root target over the top-k (completed Q, same coefficient as the target).
+static constexpr int kSeedmixSeedPerChild = 5;
+
+// 1.48 x median settling error |Q(n) - Q(final)| at n child visits
+// (tree-snapshot study), log-log interpolation, end slopes extrapolated.
+double SeedmixSettleSe(double n) {
+  static const double xs[4] = {8, 32, 128, 512},
+                      ys[4] = {.074, .058, .044, .028};
+  const double lx = std::log(std::max(n, 1.0));
+  int i = 0;
+  while (i < 2 && lx > std::log(xs[i + 1])) ++i;
+  const double sl = (std::log(ys[i + 1]) - std::log(ys[i])) /
+                    (std::log(xs[i + 1]) - std::log(xs[i]));
+  return 1.48 * std::exp(std::log(ys[i]) + sl * (lx - std::log(xs[i])));
+}
+
+// Returns the index in gmove_info[0, m) of the next child to visit.
+// `q_coeff` = kVisit + target sigma.
+int SeedmixSelect(const TreeNode* root, const GumbelMoveInfo* gmove_info, int m,
+                  float w, float q_coeff) {
+  constexpr double kTau = 0.25;
+  constexpr double kSeUnvisited = 0.25;
+  const auto q_norm = [](double q) { return (q + 1.1) / 2.2; };
+  absl::InlinedVector<double, 16> pk(m), q(m), se(m), lp(m), z(m), s(m);
+  double pk_sum = 0, n_tot = 0;
+  for (int i = 0; i < m; ++i) {
+    pk_sum += (pk[i] = root->move_probs[gmove_info[i].move_encoding]);
+  }
+  for (int i = 0; i < m; ++i) {
+    pk[i] = pk_sum > 0 ? pk[i] / pk_sum : 1.0 / m;
+  }
+  const double v_mix = VMixed(root);
+  double z_max = -1e300;
+  for (int i = 0; i < m; ++i) {
+    const int a = gmove_info[i].move_encoding;
+    const double n_a = NAction(root, a);
+    n_tot += n_a;
+    q[i] = n_a > 0 ? Q(root, a) : root->v;
+    se[i] = n_a > 0 ? SeedmixSettleSe(n_a) : kSeUnvisited;
+    z[i] =
+        root->move_logits[a] + q_coeff * q_norm(n_a > 0 ? Q(root, a) : v_mix);
+    z_max = std::max(z_max, z[i]);
+  }
+
+  // P(best).
+  double lp_max = -1e300;
+  for (int i = 0; i < m; ++i) {
+    double ev = 0;
+    for (int j = 0; j < m; ++j) {
+      if (q[j] > q[i]) {
+        ev += (q[j] - q[i]) * (q[j] - q[i]) /
+              (2 * (se[i] * se[i] + se[j] * se[j]));
+      }
+    }
+    lp[i] = kTau * std::log(0.98 * pk[i] + 0.02 / m) - ev;
+    lp_max = std::max(lp_max, lp[i]);
+  }
+  double lp_sum = 0, z_sum = 0, s_sum = 0;
+  for (int i = 0; i < m; ++i) {
+    lp_sum += (lp[i] = std::exp(lp[i] - lp_max));
+    z_sum += (z[i] = std::exp(z[i] - z_max));
+  }
+  for (int i = 0; i < m; ++i) {
+    lp[i] /= lp_sum;
+    const double pw = 0.75 * z[i] / z_sum + 0.25 * pk[i];
+    s_sum += (s[i] = std::pow(pw * (1 - pw), 1.0 / 1.6));
+  }
+
+  int best = 0;
+  double best_d = -1e300;
+  for (int i = 0; i < m; ++i) {
+    double psi = 0.5 * lp[i];
+    for (int l = 0; l < m; ++l) {
+      if (l != i) psi += 0.5 * lp[l] * lp[i] / std::max(1.0 - lp[l], 1e-12);
+    }
+    const double t = w * psi + (1 - w) * s[i] / s_sum;
+    const double d =
+        t * (n_tot + 1) - NAction(root, gmove_info[i].move_encoding);
+    if (d > best_d) {
+      best_d = d;
+      best = i;
+    }
+  }
+  return best;
+}
+
 }  // namespace
 
 float ComputeKLD(
@@ -412,8 +509,66 @@ GumbelResult GumbelEvaluator::SearchRoot(core::Probability& probability,
     }
   }
 
+  // One root visit: plays the move, searches the child subtree, backs up.
+  const auto visit_child = [&](const GumbelMoveInfo& move_info) {
+    Game search_game = game;
+    search_game.PlayMove(move_info.move_loc, color_to_move);
+
+    // This branch should only trigger once in this search.
+    if (!root->children[move_info.move_encoding]) {
+      // After the move, it's the opponent's turn.
+      root->children[move_info.move_encoding] = node_table->GetOrCreate(
+          search_game.board().hash(), game::OppositeColor(color_to_move),
+          search_game.IsGameOver());
+    }
+    TreeNode* child = root->children[move_info.move_encoding];
+    const bool enable_var_scaling = params.nonroot_var_scale_prior_visits >= 0;
+    const PuctParams nonroot_puct_params =
+        PuctParams::Builder()
+            .set_enable_var_scaling(enable_var_scaling)
+            .set_var_scale_prior_visits(
+                enable_var_scaling ? params.nonroot_var_scale_prior_visits : 0)
+            .build();
+    PuctSearchPolicy nonroot_policy(nonroot_puct_params);
+    SearchPath search_path =
+        Search(probability, search_game, node_table, child,
+               game::OppositeColor(color_to_move), color_to_move,
+               root->init_score_est, &nonroot_policy, /*first_is_root=*/false);
+
+    // update tree
+    const bool use_idempotent_updates =
+        node_table->is_graph() || (bias_cache_ != nullptr);
+    Backward(search_path, nonroot_puct_params, use_idempotent_updates);
+    root->child_visits[move_info.move_encoding] += 1;
+    // TODO: Update root max_child_n?
+#if 0
+    if (root->child_visits[move_info.move_encoding] > root->max_child_n) {
+      root->max_child_n = root->child_visits[move_info.move_encoding];
+    }
+#endif
+    ++visits_spent;
+  };
+
   const int m = k;
-  while (k > 1) {
+  // Seedmix allocation replaces sequential halving. It needs budget left
+  // after the seed round; otherwise sequential halving runs.
+  const bool use_seedmix =
+      params.seedmix_w > 0 && m > 1 && n > kSeedmixSeedPerChild * m;
+  if (use_seedmix) {
+    const float q_coeff =
+        kVisit +
+        2 * std::log(static_cast<float>(theoretical_winner_visits + 1));
+    for (int step = 0; step < n; ++step) {
+      const int i =
+          step < kSeedmixSeedPerChild * m
+              ? step % m
+              : SeedmixSelect(root, gmove_info, m, params.seedmix_w, q_coeff);
+      visit_child(gmove_info[i]);
+    }
+    update_qtransform(m);
+    std::sort(gmove_info, gmove_info + m, GumbelMoveInfoGreater);
+  }
+  while (!use_seedmix && k > 1) {
     // We are supporting three search modes:
     // 1. normal
     // 2. early stopping
@@ -446,45 +601,7 @@ GumbelResult GumbelEvaluator::SearchRoot(core::Probability& probability,
           // We have less valid moves than k.
           continue;
         }
-
-        Game search_game = game;
-        search_game.PlayMove(move_info.move_loc, color_to_move);
-
-        // This branch should only trigger once in this search.
-        if (!root->children[move_info.move_encoding]) {
-          // After the move, it's the opponent's turn.
-          root->children[move_info.move_encoding] = node_table->GetOrCreate(
-              search_game.board().hash(), game::OppositeColor(color_to_move),
-              search_game.IsGameOver());
-        }
-        TreeNode* child = root->children[move_info.move_encoding];
-        const bool enable_var_scaling =
-            params.nonroot_var_scale_prior_visits >= 0;
-        const PuctParams nonroot_puct_params =
-            PuctParams::Builder()
-                .set_enable_var_scaling(enable_var_scaling)
-                .set_var_scale_prior_visits(
-                    enable_var_scaling ? params.nonroot_var_scale_prior_visits
-                                       : 0)
-                .build();
-        PuctSearchPolicy nonroot_policy(nonroot_puct_params);
-        SearchPath search_path = Search(
-            probability, search_game, node_table, child,
-            game::OppositeColor(color_to_move), color_to_move,
-            root->init_score_est, &nonroot_policy, /*first_is_root=*/false);
-
-        // update tree
-        const bool use_idempotent_updates =
-            node_table->is_graph() || (bias_cache_ != nullptr);
-        Backward(search_path, nonroot_puct_params, use_idempotent_updates);
-        root->child_visits[move_info.move_encoding] += 1;
-        // TODO: Update root max_child_n?
-#if 0
-        if (root->child_visits[move_info.move_encoding] > root->max_child_n) {
-          root->max_child_n = root->child_visits[move_info.move_encoding];
-        }
-#endif
-        ++visits_spent;
+        visit_child(move_info);
       }
 
       if (visit_num % early_stopping_check_interval ==

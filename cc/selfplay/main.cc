@@ -84,6 +84,9 @@ ABSL_FLAG(std::string, sel_mult_calibration_file, "",
           "hardcoded defaults in SelMultCalibration are used.");
 ABSL_FLAG(bool, early_stopping_enabled, false,
           "Whether to enable stopping search early.");
+ABSL_FLAG(float, seedmix_w, 0.0f,
+          "Seedmix root allocation mix weight for trainable moves (0 = "
+          "sequential halving). Fast moves always use sequential halving.");
 ABSL_FLAG(std::string, sgfpos_path, "",
           "Path to the sgfpos start positions (see LoadSgfPos). If empty, no "
           "games start from sgfpos positions.");
@@ -309,6 +312,7 @@ int main(int argc, char** argv) {
             << "  bias_cache_alpha=" << absl::GetFlag(FLAGS_bias_cache_alpha);
   LOG(INFO) << "  nonroot_var_scale_prior_visits="
             << absl::GetFlag(FLAGS_nonroot_var_scale_prior_visits);
+  LOG(INFO) << "  seedmix_w=" << absl::GetFlag(FLAGS_seedmix_w);
   LOG(INFO) << "  fork_probs (per fresh game):  early="
             << fork_params.early_fork_prob
             << "  late=" << fork_params.late_fork_prob
@@ -372,7 +376,8 @@ int main(int argc, char** argv) {
             absl::GetFlag(FLAGS_bias_cache_lambda),
             absl::GetFlag(FLAGS_bias_cache_alpha),
             absl::GetFlag(FLAGS_nonroot_var_scale_prior_visits), fork_params,
-            calibration, absl::GetFlag(FLAGS_early_stopping_enabled), sgfpos});
+            calibration, absl::GetFlag(FLAGS_early_stopping_enabled), sgfpos,
+            absl::GetFlag(FLAGS_seedmix_w)});
     threads.emplace_back(std::move(thread));
   }
 
