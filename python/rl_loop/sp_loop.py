@@ -183,6 +183,7 @@ def loop(
             + f" --nn_timeout_us={config.nn_timeout_us}"
             + f" --nn_batch_size={config.nn_batch_size}"
             + f" --surprise_weighting={config.surprise_weighting}"
+            + (" --variable_fast_search" if config.variable_fast_search else "")
             + (f" --sel_mult_calibration_file={calib_file}" if calib_file else "")
             + (
                 f" --sgfpos_path={Path(Path(__file__).parent.parent.parent, config.sgfpos_path)}"

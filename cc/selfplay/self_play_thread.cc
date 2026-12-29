@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <mutex>
 #include <sstream>
 #include <tuple>
 
@@ -36,6 +37,28 @@ using namespace ::recorder;
 
 // Whether the current thread should log.
 static constexpr int kShouldLogShard = 8;
+
+// Variable fast search (SPConfig::variable_fast_search). One anchor A per
+// process, shared by all threads. Each fast move moves A by
+// kVfsGain * (target - n), so the mean request converges to the target. A
+// starts at kVfsInitAnchorRatio * target: at target 50, arm B self-play held A
+// at 77.2 over 2.9M fast moves (2026-12-19).
+static constexpr float kVfsInitAnchorRatio = 1.55f;
+static constexpr float kVfsGain = 0.001f;
+
+// Returns the fast-move request for `n_pre` reused root visits and updates the
+// anchor. Sets `anchor_used` to the anchor before the update.
+static int VfsRequest(int n_pre, int target, float* anchor_used) {
+  static std::mutex mu;
+  static float anchor = kVfsInitAnchorRatio * target;
+  std::lock_guard<std::mutex> lock(mu);
+  int n = std::max(0, static_cast<int>(std::lround(anchor - n_pre / 2.0f)));
+  // SearchRoot treats n == 1 as a raw-policy sample, so use the tree instead.
+  if (n == 1) n = 0;
+  *anchor_used = anchor;
+  anchor += kVfsGain * (target - n);
+  return n;
+}
 
 // Probability to add any state to the seen buffer. Default = ~1 per game.
 static constexpr float kAddSeenStateProb = 0.003f;
@@ -688,6 +711,7 @@ void Run(size_t seed, int thread_id, NNInterface* nn_interface,
            is_move_selected_for_training && false);
       bool const early_stopping_enabled =
           !is_move_over_search && config.early_stopping_enabled;
+      float vfs_anchor_used = -1.0f;
       auto const [gumbel_n, gumbel_k, noise_scaling] = [&]() {
         int gumbel_n, gumbel_k;
         float noise_scaling = 1.0f;
@@ -701,7 +725,10 @@ void Run(size_t seed, int thread_id, NNInterface* nn_interface,
           gumbel_n = trainable_gumbel_params.n;
           gumbel_k = trainable_gumbel_params.k;
         } else {
-          gumbel_n = config.default_params.n;
+          gumbel_n =
+              config.variable_fast_search
+                  ? VfsRequest(n_pre, config.default_params.n, &vfs_anchor_used)
+                  : config.default_params.n;
           gumbel_k = fast_move_gumbel_k;
           noise_scaling = fast_move_noise_scaling;
         }
@@ -789,6 +816,11 @@ void Run(size_t seed, int thread_id, NNInterface* nn_interface,
                                           color_to_move, opening_temp);
           }
           return res;
+        }
+        if (gumbel_n == 0) {
+          // Variable fast search requested no visits.
+          return gumbel_evaluator.SampleFromTree(probability, game, root_node,
+                                                 color_to_move, tau);
         }
         return is_move_selected_for_training || !use_puct_fast_search
                    ? gumbel_evaluator.SearchRoot(
@@ -1028,7 +1060,8 @@ void Run(size_t seed, int thread_id, NNInterface* nn_interface,
           << "  Visits=" << gumbel_res.visits << "  Tau=" << tau
           << "  NoiseScaling=" << noise_scaling
           << "  PUCT Fast Search=" << use_puct_fast_search
-          << "  PUCT Root FPU=" << fast_move_root_fpu << "\n";
+          << "  PUCT Root FPU=" << fast_move_root_fpu
+          << "  VfsA=" << vfs_anchor_used << "\n";
         s << "Last 5 Moves: " << game.move(game.num_moves() - 5) << "  "
           << game.move(game.num_moves() - 4) << "  "
           << game.move(game.num_moves() - 3) << "  "

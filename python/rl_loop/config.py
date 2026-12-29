@@ -76,6 +76,9 @@ class RunConfig(object):
     # 2N threads queueing into the static engine of batch N (selfplay
     # --nn_batch_size). N must equal the engine batch, SELFPLAY_BATCH_SIZE.
     nn_batch_size: int = 0
+    # Variable fast search (selfplay --variable_fast_search): fast-move visits vary
+    # with the reused tree size, mean = the fast n.
+    variable_fast_search: bool = False
 
 
 def parse(run_id: str) -> RunConfig:
@@ -143,6 +146,7 @@ def parse(run_id: str) -> RunConfig:
         lr_warmup = obj.get("lr_warmup", False)
         surprise_weighting = obj.get("surprise_weighting", "legacy")
         nn_batch_size = obj.get("nn_batch_size", 0)
+        variable_fast_search = obj.get("variable_fast_search", False)
 
         return RunConfig(
             from_existing_run,
@@ -195,4 +199,5 @@ def parse(run_id: str) -> RunConfig:
             lr_warmup=lr_warmup,
             surprise_weighting=surprise_weighting,
             nn_batch_size=nn_batch_size,
+            variable_fast_search=variable_fast_search,
         )
