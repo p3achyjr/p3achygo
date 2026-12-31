@@ -243,6 +243,7 @@
   "lr_warmup": false,
   "surprise_weighting": "banded",
   "variable_fast_search": true,
+  "reuse_factor": 3.2,
   "nn_batch_size": 96,
   "_note": "Golden run from gen 850 (2026-12-29): nbtres SWA+live 775 pair installed as gen 850. LR 6e-5 constant. Pass --train_flags with --batch_renorm, --adaptive_wd, --gamma_center1_wd_factor=0.25 and --trunk_beta_noreg."
 }
