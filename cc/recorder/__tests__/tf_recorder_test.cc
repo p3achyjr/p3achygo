@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -601,6 +602,32 @@ MoveSearchRecord BandedRecord(int move_num, float kld, float root_q) {
 
 int Argmax(const PolicyArray& pi) {
   return static_cast<int>(std::max_element(pi.begin(), pi.end()) - pi.begin());
+}
+
+TEST_CASE("TfRecorder writes stats files only with write_stats") {
+  for (const bool write_stats : {false, true}) {
+    char tmpl[] = "/tmp/tf_recorder_test_XXXXXX";
+    REQUIRE(mkdtemp(tmpl) != nullptr);
+    const std::string tmpdir = std::string(tmpl) + "/";
+    auto rec = TfRecorder::Create(tmpdir, /*num_threads=*/1, /*gen=*/0,
+                                  /*worker_id=*/"test",
+                                  SurpriseWeighting::kLegacy, write_stats);
+    // Two flushes: the batch number must increase in both modes.
+    for (int i = 0; i < 2; ++i) {
+      rec->RecordGame(/*thread_id=*/0, game::Board{}, MakePassGame(1),
+                      {BandedRecord(0, 1.0f, 0.0f)});
+      rec->Flush();
+    }
+    std::map<std::string, int> num_files;
+    for (const auto& e : fs::directory_iterator(tmpdir)) {
+      ++num_files[e.path().extension().string()];
+    }
+    CHECK(num_files[".zz"] == 2);
+    CHECK(num_files[".done"] == 2);
+    CHECK(num_files[".stats"] == (write_stats ? 2 : 0));
+    CHECK(num_files[".visit_count"] == (write_stats ? 2 : 0));
+    fs::remove_all(tmpdir);
+  }
 }
 
 TEST_CASE("TfRecorder banded: equal surprise writes each move once") {

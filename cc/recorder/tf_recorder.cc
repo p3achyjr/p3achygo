@@ -234,7 +234,8 @@ inline int Timestamp() {
 class TfRecorderImpl final : public TfRecorder {
  public:
   TfRecorderImpl(std::string path, int num_threads, int gen,
-                 std::string worker_id, SurpriseWeighting surprise_weighting);
+                 std::string worker_id, SurpriseWeighting surprise_weighting,
+                 bool write_stats);
   ~TfRecorderImpl() = default;
 
   // Disable Copy and Move.
@@ -260,6 +261,7 @@ class TfRecorderImpl final : public TfRecorder {
   const int gen_;
   const std::string worker_id_;
   const SurpriseWeighting surprise_weighting_;
+  const bool write_stats_;
 
   std::array<std::vector<Record>, constants::kMaxNumThreads> thread_records_;
   std::array<int, constants::kMaxNumThreads> thread_game_counts_;
@@ -269,12 +271,14 @@ class TfRecorderImpl final : public TfRecorder {
 
 TfRecorderImpl::TfRecorderImpl(std::string path, int num_threads, int gen,
                                std::string worker_id,
-                               SurpriseWeighting surprise_weighting)
+                               SurpriseWeighting surprise_weighting,
+                               bool write_stats)
     : path_(path),
       num_threads_(num_threads),
       gen_(gen),
       worker_id_(worker_id),
       surprise_weighting_(surprise_weighting),
+      write_stats_(write_stats),
       thread_game_counts_{},
       batch_num_(0) {}
 
@@ -487,10 +491,19 @@ void TfRecorderImpl::Flush() {
   absl::FPrintF(lock_file, "");
   fclose(lock_file);
 
+  // Update metadata fields.
+  const int batch_num = batch_num_++;
+  std::fill(thread_game_counts_.begin(),
+            thread_game_counts_.begin() + num_threads_, 0);
+
+  if (!write_stats_) {
+    return;
+  }
+
   // Dump visit count info
   std::string visit_count_filename =
       FilePath(path_) / absl::StrFormat(data::kVisitCountFormat, gen_,
-                                        batch_num_, num_games, num_records,
+                                        batch_num, num_games, num_records,
                                         timestamp, worker_id_);
   FILE* const visit_count_file = fopen(visit_count_filename.c_str(), "w");
   absl::FPrintF(
@@ -508,7 +521,7 @@ void TfRecorderImpl::Flush() {
   // Write .stats text file: percentile table for each field (p0..p100 at 5%
   // increments), one row per field.
   std::string stats_filename =
-      FilePath(path_) / absl::StrFormat(data::kStatsFormat, gen_, batch_num_,
+      FilePath(path_) / absl::StrFormat(data::kStatsFormat, gen_, batch_num,
                                         num_games, num_records, timestamp,
                                         worker_id_);
   FILE* const stats_file = fopen(stats_filename.c_str(), "w");
@@ -667,19 +680,14 @@ void TfRecorderImpl::Flush() {
   }
 
   fclose(stats_file);
-
-  // Update metadata fields.
-  ++batch_num_;
-  std::fill(thread_game_counts_.begin(),
-            thread_game_counts_.begin() + num_threads_, 0);
 }
 }  // namespace
 
 /* static */ std::unique_ptr<TfRecorder> TfRecorder::Create(
     std::string path, int num_threads, int gen, std::string worker_id,
-    SurpriseWeighting surprise_weighting) {
+    SurpriseWeighting surprise_weighting, bool write_stats) {
   return std::make_unique<TfRecorderImpl>(path, num_threads, gen, worker_id,
-                                          surprise_weighting);
+                                          surprise_weighting, write_stats);
 }
 
 }  // namespace recorder

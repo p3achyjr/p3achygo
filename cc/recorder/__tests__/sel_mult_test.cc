@@ -103,8 +103,10 @@ TEST_CASE("stats file has expected_std.n* and v_outcome_stddev_adj rows") {
   const std::string dir = "/tmp/tf_recorder_test";
   std::system(("mkdir -p " + dir).c_str());
 
-  auto recorder = TfRecorder::Create(dir, /*num_threads=*/1, /*gen=*/0,
-                                     /*worker_id=*/"test");
+  auto recorder =
+      TfRecorder::Create(dir, /*num_threads=*/1, /*gen=*/0,
+                         /*worker_id=*/"test", SurpriseWeighting::kLegacy,
+                         /*write_stats=*/true);
 
   std::vector<MoveSearchStats> stats = {
       MakeStat(/*v_outcome_stddev=*/0.15f, /*visit_count_pre=*/30.0f),
@@ -146,7 +148,8 @@ TEST_CASE("v_outcome_stddev_adj row appears before expected_std scalars") {
   const std::string dir = "/tmp/tf_recorder_test3";
   std::system(("mkdir -p " + dir).c_str());
 
-  auto recorder = TfRecorder::Create(dir, 1, 0, "test");
+  auto recorder = TfRecorder::Create(
+      dir, 1, 0, "test", SurpriseWeighting::kLegacy, /*write_stats=*/true);
   std::vector<MoveSearchStats> stats = {
       MakeStat(0.15f, 30.0f),
       MakeStat(0.20f, 80.0f),
@@ -184,7 +187,8 @@ TEST_CASE("ComputePercentiles: correct p01/p50/p99 on known distribution") {
   const std::string dir = "/tmp/tf_recorder_test4";
   std::system(("mkdir -p " + dir).c_str());
 
-  auto recorder = TfRecorder::Create(dir, 1, 0, "test");
+  auto recorder = TfRecorder::Create(
+      dir, 1, 0, "test", SurpriseWeighting::kLegacy, /*write_stats=*/true);
 
   // Record 50 2-pass games to get 100 stat entries with kld in [0.01, 1.00].
   for (int g = 0; g < 50; ++g) {
@@ -226,7 +230,8 @@ TEST_CASE("freq_weight percentiles written and sensible") {
   const std::string dir = "/tmp/tf_recorder_test5";
   std::system(("mkdir -p " + dir).c_str());
 
-  auto recorder = TfRecorder::Create(dir, 1, 0, "test");
+  auto recorder = TfRecorder::Create(
+      dir, 1, 0, "test", SurpriseWeighting::kLegacy, /*write_stats=*/true);
   std::vector<MoveSearchStats> stats = {
       MakeStat(0.15f, 30.0f, 1.0f, 0.2f),
       MakeStat(0.15f, 30.0f, 1.0f, 0.2f),
@@ -262,8 +267,10 @@ TEST_CASE("sel_mult_mean scalar is written") {
   const std::string dir = "/tmp/tf_recorder_test2";
   std::system(("mkdir -p " + dir).c_str());
 
-  auto recorder = TfRecorder::Create(dir, /*num_threads=*/1, /*gen=*/0,
-                                     /*worker_id=*/"test");
+  auto recorder =
+      TfRecorder::Create(dir, /*num_threads=*/1, /*gen=*/0,
+                         /*worker_id=*/"test", SurpriseWeighting::kLegacy,
+                         /*write_stats=*/true);
 
   std::vector<MoveSearchStats> stats = {
       MakeStat(0.15f, 30.0f, /*sel_mult_modifier=*/1.5f),

@@ -23,7 +23,7 @@ class GameRecorderImpl final : public GameRecorder {
  public:
   GameRecorderImpl(std::string path, int num_threads, int flush_interval,
                    int gen, std::string worker_id,
-                   SurpriseWeighting surprise_weighting);
+                   SurpriseWeighting surprise_weighting, bool write_stats);
   ~GameRecorderImpl();
 
   // Disable Copy and Move.
@@ -70,12 +70,13 @@ class GameRecorderImpl final : public GameRecorder {
 GameRecorderImpl::GameRecorderImpl(std::string path, int num_threads,
                                    int flush_interval, int gen,
                                    std::string worker_id,
-                                   SurpriseWeighting surprise_weighting)
+                                   SurpriseWeighting surprise_weighting,
+                                   bool write_stats)
     : sgf_recorder_(SgfRecorder::Create(FilePath(path) / recorder::kSgfDir,
                                         num_threads, gen, worker_id)),
       tf_recorder_(TfRecorder::Create(FilePath(path) / recorder::kChunkDir,
                                       num_threads, gen, worker_id,
-                                      surprise_weighting)),
+                                      surprise_weighting, write_stats)),
       running_(true),
       games_buffered_(0),
       games_written_(0),
@@ -187,8 +188,10 @@ bool GameRecorderImpl::ShouldFlush() {
 
 /* static */ std::unique_ptr<GameRecorder> GameRecorder::Create(
     std::string path, int num_threads, int flush_interval, int gen,
-    std::string worker_id, SurpriseWeighting surprise_weighting) {
+    std::string worker_id, SurpriseWeighting surprise_weighting,
+    bool write_stats) {
   return std::make_unique<GameRecorderImpl>(path, num_threads, flush_interval,
-                                            gen, worker_id, surprise_weighting);
+                                            gen, worker_id, surprise_weighting,
+                                            write_stats);
 }
 }  // namespace recorder
