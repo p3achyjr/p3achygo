@@ -79,6 +79,9 @@ class RunConfig(object):
     # Variable fast search (selfplay --variable_fast_search): fast-move visits vary
     # with the reused tree size, mean = the fast n.
     variable_fast_search: bool = False
+    # Write .stats and .visit_count files next to the self-play chunks (selfplay
+    # --write_stats). Default: only if the sel_mult calibration needs them.
+    write_stats: bool = False
 
 
 def parse(run_id: str) -> RunConfig:
@@ -147,6 +150,7 @@ def parse(run_id: str) -> RunConfig:
         surprise_weighting = obj.get("surprise_weighting", "legacy")
         nn_batch_size = obj.get("nn_batch_size", 0)
         variable_fast_search = obj.get("variable_fast_search", False)
+        write_stats = obj.get("write_stats", sel_mult_scale_factor != 0.0)
 
         return RunConfig(
             from_existing_run,
@@ -200,4 +204,5 @@ def parse(run_id: str) -> RunConfig:
             surprise_weighting=surprise_weighting,
             nn_batch_size=nn_batch_size,
             variable_fast_search=variable_fast_search,
+            write_stats=write_stats,
         )

@@ -148,7 +148,7 @@ def loop(
         # files. Falls back to C++ defaults when no stats are available (gen 0).
         calib_file = None
         sel_mult_base = config.sel_mult_base
-        if gen > 0:
+        if gen > 0 and config.write_stats:
             calib = calib_utils.compute_calibration(local_sp_chunk_dir, gen - 1)
             calib_path = Path(local_run_dir) / f"sel_mult_calib.txt"
             if calib is not None:
@@ -184,6 +184,7 @@ def loop(
             + f" --nn_batch_size={config.nn_batch_size}"
             + f" --surprise_weighting={config.surprise_weighting}"
             + (" --variable_fast_search" if config.variable_fast_search else "")
+            + (" --write_stats" if config.write_stats else "")
             + (f" --sel_mult_calibration_file={calib_file}" if calib_file else "")
             + (
                 f" --sgfpos_path={Path(Path(__file__).parent.parent.parent, config.sgfpos_path)}"

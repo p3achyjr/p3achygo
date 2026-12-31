@@ -49,6 +49,9 @@ ABSL_FLAG(int, flush_interval, 128, "Number of games to buffer before flush.");
 ABSL_FLAG(std::string, surprise_weighting, "legacy",
           "Policy-surprise frequency weighting: legacy | banded "
           "(see recorder::SurpriseWeighting).");
+ABSL_FLAG(bool, write_stats, false,
+          "Write a .stats and a .visit_count file next to each chunk. The "
+          "sel_mult calibration in the RL loop reads the .stats files.");
 ABSL_FLAG(int, max_moves, 600, "Maximum number of moves per game.");
 ABSL_FLAG(int, gen, 0, "Model generation we are generating games from.");
 ABSL_FLAG(std::string, id, "", "Worker ID.");
@@ -287,7 +290,8 @@ int main(int argc, char** argv) {
   std::unique_ptr<recorder::GameRecorder> game_recorder =
       recorder::GameRecorder::Create(
           recorder_path, num_threads, absl::GetFlag(FLAGS_flush_interval),
-          absl::GetFlag(FLAGS_gen), worker_id, surprise_weighting);
+          absl::GetFlag(FLAGS_gen), worker_id, surprise_weighting,
+          absl::GetFlag(FLAGS_write_stats));
 
   // initialize reuse buffer.
   auto reuse_buffer = std::make_unique<selfplay::GoExploitReuseBuffer>();

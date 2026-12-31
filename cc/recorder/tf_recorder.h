@@ -43,9 +43,11 @@ class TfRecorder {
   // Flushes all pending writes. Not thread safe.
   virtual void Flush() = 0;
 
+  // `write_stats`: also write a .stats and a .visit_count file per chunk.
   static std::unique_ptr<TfRecorder> Create(
       std::string path, int num_threads, int gen, std::string worker_id,
-      SurpriseWeighting surprise_weighting = SurpriseWeighting::kLegacy);
+      SurpriseWeighting surprise_weighting = SurpriseWeighting::kLegacy,
+      bool write_stats = false);
 
  protected:
   TfRecorder() = default;
