@@ -20,9 +20,6 @@ from threading import Thread
 FLAGS = flags.FLAGS
 POLL_INTERVAL_S = 5
 
-# How many times to use each sample, on average.
-AVG_NUM_SYMMETRIES = 3
-
 running = True
 
 flags.DEFINE_string("bin_path", "", "Local path to shuffler binary.")
@@ -233,7 +230,7 @@ def loop(bin_path: str, run_id: str, local_run_dir: str):
         # calculate metadata.
         train_window_size = shuffle_metadata.training_window_size(num_samples_generated)
         select_sample_prob = shuffle_metadata.select_sample_probability(
-            train_window_size, config.games_per_gen, AVG_NUM_SYMMETRIES
+            train_window_size, config.games_per_gen, config.reuse_factor
         )
         min_gen = window_min_gen(gcs_sp_chunks, train_window_size)
         write_int(min_gen_path, min_gen)
@@ -261,12 +258,14 @@ def loop(bin_path: str, run_id: str, local_run_dir: str):
     # in the batch once, leaving each sample used an average of 1 / `generation_window``
     # number of times.
     #
-    # We want to sample each sample `AVG_NUM_SYMMETRIES` number of times, so we
+    # We want to sample each sample `reuse_factor` number of times, so we
     # should continue training past the end of self-play. We provide the number
     # of generations in our config. At each extra generation, we will simulate
     # as if we have played a new generation, and calculate our training window
     # accordingly.
-    num_samples_per_gen_est = config.games_per_gen * 75
+    num_samples_per_gen_est = (
+        config.games_per_gen * shuffle_metadata.SAMPLES_PER_GAME_EST
+    )
     total_gens = config.num_generations + config.extra_train_gens
     extra_gen = 0
     while running and chunk_gen <= total_gens:
@@ -282,7 +281,7 @@ def loop(bin_path: str, run_id: str, local_run_dir: str):
         )
         # compute sample probability as if we had played extra generations
         select_sample_prob = shuffle_metadata.select_sample_probability(
-            train_window_size, config.games_per_gen, AVG_NUM_SYMMETRIES
+            train_window_size, config.games_per_gen, config.reuse_factor
         )
 
         # then normalize training window so that we only look at samples that lie
