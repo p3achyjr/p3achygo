@@ -79,6 +79,9 @@ class RunConfig(object):
     # Variable fast search (selfplay --variable_fast_search): fast-move visits vary
     # with the reused tree size, mean = the fast n.
     variable_fast_search: bool = False
+    # Approximate number of times that each self-play sample is used in training.
+    # The shuffler sets its draw probability from it (see shuffle_metadata).
+    reuse_factor: float = 3.0
 
 
 def parse(run_id: str) -> RunConfig:
@@ -147,6 +150,7 @@ def parse(run_id: str) -> RunConfig:
         surprise_weighting = obj.get("surprise_weighting", "legacy")
         nn_batch_size = obj.get("nn_batch_size", 0)
         variable_fast_search = obj.get("variable_fast_search", False)
+        reuse_factor = obj.get("reuse_factor", 3.0)
 
         return RunConfig(
             from_existing_run,
@@ -200,4 +204,5 @@ def parse(run_id: str) -> RunConfig:
             surprise_weighting=surprise_weighting,
             nn_batch_size=nn_batch_size,
             variable_fast_search=variable_fast_search,
+            reuse_factor=reuse_factor,
         )

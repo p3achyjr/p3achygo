@@ -5,6 +5,10 @@ number of generations to train past the end of training for.
 
 from __future__ import annotations
 
+# Average number of training samples that one self-play game writes. v4 gens
+# 780-850: 52 to 55 (400/80 visits); the 2026-12 runs at 256/50 visits: 54.
+SAMPLES_PER_GAME_EST = 55
+
 
 def training_window_size(num_samples_generated: int) -> int:
     """
@@ -51,8 +55,7 @@ def select_sample_probability(
     unconditionally. Thus, if n=100000, and p=1, the correct p accounting for
     realtime generated samples is ~.2.
     """
-    samples_per_game_est = 75
-    samples_per_gen = games_per_gen * samples_per_game_est
+    samples_per_gen = games_per_gen * SAMPLES_PER_GAME_EST
     generation_window = training_window_size / samples_per_gen
     p = k / generation_window
 
